@@ -7,7 +7,7 @@ plugins {
 }
 
 group = 'org.pyjinn'
-version = '0.14'
+version = '0.15'
 
 processResources {
     def expandProps = [
