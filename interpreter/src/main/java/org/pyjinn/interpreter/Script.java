@@ -1344,6 +1344,7 @@ public class Script {
 
       // Virtual machine instruction execution.
       var callingContext = (Context) env;
+      int savedIp = callingContext.ip;
       var context =
           Instruction.FunctionCall.executeCompiledFunction(
               functionDef.enclosingClassName(), functionDef.lineno(), callingContext, this, params);
@@ -1358,6 +1359,10 @@ public class Script {
         logger.log(
             "Finished executing function %s() in virtual machine loop for %d instructions",
             functionDef.identifier().name(), numInstructions);
+
+        // Restore caller's IP since FunctionReturn (or executeCompiledFunction) incremented it,
+        // whereas this nested call was invoked from Java rather than directly by a VM instruction.
+        callingContext.ip = savedIp;
 
         // Return value was pushed onto the calling context's data stack by FunctionReturn
         // instruction executed within the local context created within executeCompiledFunction().

@@ -1812,6 +1812,20 @@ public class ScriptTest {
     assertEquals(42, script.get("foo"));
   }
 
+  @Test
+  public void javaStreamFilterAndMapWithLambdas() throws Exception {
+    env =
+        execute(
+            """
+            python_list = [x for x in range(10) if x > 2]
+            java_list = JavaList(python_list)
+            filtered_java_list = java_list.stream().filter(lambda x: x < 7).map(lambda x: 2 * x).toList()
+            after_stream = True
+            """);
+    assertEquals(List.of(6, 8, 10, 12), env.get("filtered_java_list"));
+    assertEquals(true, env.get("after_stream"));
+  }
+
   private Object getVariable(String variableName) {
     return getVariable(Object.class, variableName);
   }
