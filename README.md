@@ -86,7 +86,7 @@ lambdas.  E.g.
 ```
 $ java -jar app/build/libs/pyjinn-app-0.15-all.jar << 'EOF'
 pythonList = [x for x in range(10) if x > 2]
-javaList = pythonList.getJavaList()
+javaList = JavaList(pythonList)
 filteredJavaList = javaList.stream().filter(lambda x: x < 7).map(lambda x: 2 * x).toList()
 print(filteredJavaList)
 EOF
