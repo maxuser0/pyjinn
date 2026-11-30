@@ -1460,19 +1460,38 @@ sealed interface Instruction {
     }
   }
 
+  private static void closeAutoCloseable(
+      String filename, int lineno, Context context, AutoCloseable closeable) {
+    try {
+      context.enterFunction(filename, lineno);
+      closeable.close();
+    } catch (RuntimeException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new PyjException(e);
+    } finally {
+      context.leaveFunction();
+    }
+  }
+
   record WithEnter(String filename, int lineno) implements Instruction {
     @Override
     public Context execute(Context context) {
       var manager = context.peekData();
       var enterMethod = FunctionCall.getSpecialMethod(manager, "__enter__");
       var exitMethod = FunctionCall.getSpecialMethod(manager, "__exit__");
-      if (enterMethod == null || exitMethod == null) {
-        throw new IllegalArgumentException(
-            "'%s' object does not support the context manager protocol"
-                .formatted(Script.getSimpleTypeName(manager)));
+      if (enterMethod != null && exitMethod != null) {
+        return FunctionCall.invokeFunction(
+            filename, lineno, context, enterMethod, new Object[] {manager});
       }
-      return FunctionCall.invokeFunction(
-          filename, lineno, context, enterMethod, new Object[] {manager});
+      if (enterMethod == null && exitMethod == null && manager instanceof AutoCloseable) {
+        context.pushData(manager);
+        ++context.ip;
+        return context;
+      }
+      throw new IllegalArgumentException(
+          "'%s' object does not support the context manager protocol or AutoCloseable"
+              .formatted(Script.getSimpleTypeName(manager)));
     }
 
     @Override
@@ -1486,13 +1505,19 @@ sealed interface Instruction {
     public Context execute(Context context) {
       var manager = context.popData();
       var exitMethod = FunctionCall.getSpecialMethod(manager, "__exit__");
-      if (exitMethod == null) {
-        throw new IllegalArgumentException(
-            "'%s' object does not support the context manager protocol"
-                .formatted(Script.getSimpleTypeName(manager)));
+      if (exitMethod != null) {
+        return FunctionCall.invokeFunction(
+            filename, lineno, context, exitMethod, new Object[] {manager, null, null, null});
       }
-      return FunctionCall.invokeFunction(
-          filename, lineno, context, exitMethod, new Object[] {manager, null, null, null});
+      if (manager instanceof AutoCloseable closeable) {
+        closeAutoCloseable(filename, lineno, context, closeable);
+        context.pushData(null);
+        ++context.ip;
+        return context;
+      }
+      throw new IllegalArgumentException(
+          "'%s' object does not support the context manager protocol or AutoCloseable"
+              .formatted(Script.getSimpleTypeName(manager)));
     }
   }
 
@@ -1509,17 +1534,26 @@ sealed interface Instruction {
       context.pushData(activeException);
 
       var exitMethod = FunctionCall.getSpecialMethod(manager, "__exit__");
-      if (exitMethod == null) {
-        throw new IllegalArgumentException(
-            "'%s' object does not support the context manager protocol"
-                .formatted(Script.getSimpleTypeName(manager)));
+      if (exitMethod != null) {
+        var unwrapped = PyjException.unwrap(activeException);
+        var excType = PyjClass.typeOf(unwrapped);
+
+        return FunctionCall.invokeFunction(
+            filename,
+            lineno,
+            context,
+            exitMethod,
+            new Object[] {manager, excType, unwrapped, null});
       }
-
-      var unwrapped = PyjException.unwrap(activeException);
-      var excType = PyjClass.typeOf(unwrapped);
-
-      return FunctionCall.invokeFunction(
-          filename, lineno, context, exitMethod, new Object[] {manager, excType, unwrapped, null});
+      if (manager instanceof AutoCloseable closeable) {
+        closeAutoCloseable(filename, lineno, context, closeable);
+        context.pushData(false);
+        ++context.ip;
+        return context;
+      }
+      throw new IllegalArgumentException(
+          "'%s' object does not support the context manager protocol or AutoCloseable"
+              .formatted(Script.getSimpleTypeName(manager)));
     }
   }
 

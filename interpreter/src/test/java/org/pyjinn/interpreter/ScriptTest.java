@@ -2542,6 +2542,234 @@ public class ScriptTest {
     assertEquals("a", copiedTuple.__getitem__(0));
   }
 
+  public static class RecordingAutoCloseable implements AutoCloseable {
+    public final String name;
+    private final List<Object> events;
+    private final Exception closeException;
+    public boolean closed;
+
+    public RecordingAutoCloseable(String name, List<Object> events) {
+      this(name, events, null);
+    }
+
+    public RecordingAutoCloseable(String name, List<Object> events, Exception closeException) {
+      this.name = name;
+      this.events = events;
+      this.closeException = closeException;
+    }
+
+    public String getName() {
+      return name;
+    }
+
+    @Override
+    public void close() throws Exception {
+      closed = true;
+      events.add("close:" + name);
+      if (closeException != null) {
+        throw closeException;
+      }
+    }
+  }
+
+  public static AutoCloseable createPrivateAutoCloseable(String name, List<Object> events) {
+    return new AutoCloseable() {
+      @Override
+      public void close() {
+        events.add("close:" + name);
+      }
+    };
+  }
+
+  @Test
+  public void withStatementAutoCloseableBasicAndJdkTypes() throws Exception {
+    execute(
+        """
+        ArrayList = JavaClass("java.util.ArrayList")
+        BufferedReader = JavaClass("java.io.BufferedReader")
+        StringReader = JavaClass("java.io.StringReader")
+        Recording = JavaClass("org.pyjinn.interpreter.ScriptTest$RecordingAutoCloseable")
+        ScriptTest = JavaClass("org.pyjinn.interpreter.ScriptTest")
+
+        events = ArrayList()
+        r1 = Recording("a", events)
+        r2 = Recording("b", events)
+
+        with r1 as x:
+          same_obj = (x == r1)
+          events.add("body:" + x.getName())
+          closed_inside = x.closed
+        closed_after = r1.closed
+
+        with r2:
+          events.add("body:b")
+
+        with ScriptTest.createPrivateAutoCloseable("priv", events):
+          events.add("body:priv")
+
+        with BufferedReader(StringReader("hello\\nworld")) as reader:
+          first_line = reader.readLine()
+          second_line = reader.readLine()
+        """);
+    assertEquals(true, getVariable("same_obj"));
+    assertEquals(false, getVariable("closed_inside"));
+    assertEquals(true, getVariable("closed_after"));
+    assertEquals("hello", getVariable("first_line"));
+    assertEquals("world", getVariable("second_line"));
+    assertEquals(
+        List.of("body:a", "close:a", "body:b", "close:b", "body:priv", "close:priv"),
+        getVariable("events"));
+  }
+
+  @Test
+  public void withStatementAutoCloseableExceptions() throws Exception {
+    execute(
+        """
+        ArrayList = JavaClass("java.util.ArrayList")
+        IOException = JavaClass("java.io.IOException")
+        IllegalStateException = JavaClass("java.lang.IllegalStateException")
+        Recording = JavaClass("org.pyjinn.interpreter.ScriptTest$RecordingAutoCloseable")
+
+        events = ArrayList()
+
+        # Body exception propagates and resource is closed.
+        caught_body = None
+        r_body = Recording("body_exc", events)
+        try:
+          with r_body as r:
+            events.add("in:" + r.getName())
+            raise IllegalStateException("body_boom")
+        except IllegalStateException as e:
+          caught_body = e.getMessage()
+
+        # Checked exception thrown by close() on normal exit.
+        caught_checked = None
+        try:
+          with Recording("checked_close", events, IOException("io_boom")):
+            events.add("in:checked_close")
+        except IOException as e:
+          caught_checked = e.getMessage()
+
+        # RuntimeException thrown by close() on normal exit.
+        caught_runtime = None
+        try:
+          with Recording("runtime_close", events, IllegalStateException("rt_boom")):
+            events.add("in:runtime_close")
+        except IllegalStateException as e:
+          caught_runtime = e.getMessage()
+
+        # Checked exception thrown by close() during exceptional exit propagates.
+        caught_close_over_body = None
+        try:
+          with Recording("close_over_body", events, IOException("close_wins")):
+            raise IllegalStateException("body_loses")
+        except IOException as e:
+          caught_close_over_body = e.getMessage()
+        """);
+    assertEquals("body_boom", getVariable("caught_body"));
+    assertEquals("io_boom", getVariable("caught_checked"));
+    assertEquals("rt_boom", getVariable("caught_runtime"));
+    assertEquals("close_wins", getVariable("caught_close_over_body"));
+    assertEquals(
+        List.of(
+            "in:body_exc",
+            "close:body_exc",
+            "in:checked_close",
+            "close:checked_close",
+            "in:runtime_close",
+            "close:runtime_close",
+            "close:close_over_body"),
+        getVariable("events"));
+  }
+
+  @Test
+  public void withStatementAutoCloseableMultipleMixedAndControlFlow() throws Exception {
+    execute(
+        """
+        ArrayList = JavaClass("java.util.ArrayList")
+        Object = JavaClass("java.lang.Object")
+        Recording = JavaClass("org.pyjinn.interpreter.ScriptTest$RecordingAutoCloseable")
+
+        events = ArrayList()
+
+        class SuppressCM:
+          def __init__(self, name):
+            self.name = name
+          def __enter__(self):
+            events.add("enter:" + self.name)
+            return self.name
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            events.add("exit:" + self.name)
+            return True
+
+        # Multiple AutoCloseables close in LIFO order.
+        with Recording("first", events) as a, Recording("second", events) as b:
+          events.add("pair:" + a.getName() + "," + b.getName())
+
+        # Second item is not a context manager; first AutoCloseable must still close.
+        caught_non_cm_msg = None
+        try:
+          with Recording("before_bad", events), Object():
+            events.add("unreachable")
+        except Exception as e:
+          caught_non_cm_msg = e.getMessage()
+
+        # Mixing Python context manager and Java AutoCloseable (both orders).
+        with SuppressCM("py_outer") as p, Recording("java_inner", events) as j:
+          events.add("mixed1:" + p + "," + j.getName())
+          raise Exception("suppressed_by_outer")
+
+        with Recording("java_outer", events) as j, SuppressCM("py_inner") as p:
+          events.add("mixed2:" + j.getName() + "," + p)
+          raise Exception("suppressed_by_inner")
+
+        # Return, break, continue, and generator yield close AutoCloseable resources.
+        def early_return():
+          with Recording("ret", events):
+            return 42
+
+        ret_val = early_return()
+
+        for i in range(3):
+          with Recording("loop_" + str(i), events):
+            if i == 0:
+              continue
+            if i == 1:
+              break
+
+        def gen():
+          with Recording("gen", events):
+            yield 1
+            yield 2
+
+        gen_vals = list(gen())
+        """);
+    assertEquals(
+        "'Object' object does not support the context manager protocol or AutoCloseable",
+        getVariable("caught_non_cm_msg"));
+    assertEquals(42, getVariable("ret_val"));
+    assertEquals(new Script.PyjList(List.of(1, 2)), getVariable("gen_vals"));
+    assertEquals(
+        List.of(
+            "pair:first,second",
+            "close:second",
+            "close:first",
+            "close:before_bad",
+            "enter:py_outer",
+            "mixed1:py_outer,java_inner",
+            "close:java_inner",
+            "exit:py_outer",
+            "enter:py_inner",
+            "mixed2:java_outer,py_inner",
+            "exit:py_inner",
+            "close:java_outer",
+            "close:ret",
+            "close:loop_0",
+            "close:loop_1",
+            "close:gen"),
+        getVariable("events"));
+  }
+
   private Object getVariable(String variableName) {
     return getVariable(Object.class, variableName);
   }

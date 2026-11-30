@@ -554,7 +554,8 @@ class Compiler {
     compileExpression(item.contextExpr(), code);
     int mgrStackDepth = statementStackDepth + 1;
 
-    // Validate __enter__/__exit__ and invoke mgr.__enter__() -> pushes enter result (depth: D + 2).
+    // Validate __enter__/__exit__ (or AutoCloseable) and invoke __enter__() -> pushes enter result
+    // (depth: D + 2).
     code.addInstruction(withLineno, new Instruction.WithEnter(filename, withLineno));
 
     // Protected range starts after __enter__() succeeds (includes optional_vars assignment).
