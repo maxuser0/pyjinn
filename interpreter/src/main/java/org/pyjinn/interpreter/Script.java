@@ -875,6 +875,27 @@ public class Script {
                       : Optional.of(parseStatementBlock(finalBody)));
             }
 
+          case "With":
+            {
+              var itemsArray = getAttr(element, "items").getAsJsonArray();
+              var items = new ArrayList<WithItem>(itemsArray.size());
+              for (var itemElement : itemsArray) {
+                var contextExpr = parseExpression(getAttr(itemElement, "context_expr"));
+                var optionalVarsElement = getAttr(itemElement, "optional_vars");
+                Optional<Expression> optionalVars;
+                if (optionalVarsElement.isJsonNull()) {
+                  optionalVars = Optional.empty();
+                } else {
+                  var target = parseExpression(optionalVarsElement);
+                  defineVariables(target);
+                  optionalVars = Optional.of(target);
+                }
+                items.add(new WithItem(contextExpr, optionalVars));
+              }
+              return new WithBlock(
+                  filename, getLineno(element), items, parseStatementBlock(getBody(element)));
+            }
+
           case "Raise":
             return new RaiseStatement(getLineno(element), parseExpression(getAttr(element, "exc")));
 
@@ -2360,6 +2381,24 @@ public class Script {
             out.append("  " + fb.toString().replaceAll("\n", "\n  ") + "\n");
           });
       return out.toString();
+    }
+  }
+
+  public record WithItem(Expression contextExpr, Optional<Expression> optionalVars) {
+    @Override
+    public String toString() {
+      return optionalVars
+          .map(vars -> "%s as %s".formatted(contextExpr, vars))
+          .orElseGet(contextExpr::toString);
+    }
+  }
+
+  public record WithBlock(String filename, int lineno, List<WithItem> items, Statement body)
+      implements Statement {
+    @Override
+    public String toString() {
+      var itemsStr = items.stream().map(WithItem::toString).collect(joining(", "));
+      return "with %s:\n  %s\n".formatted(itemsStr, body.toString().replaceAll("\n", "\n  "));
     }
   }
 
@@ -4520,6 +4559,10 @@ public class Script {
               }
             });
 
+    public static PyjTuple of(Object... items) {
+      return new PyjTuple(items);
+    }
+
     public PyjTuple(Object[] array) {
       super(TYPE, PyjDict.EMPTY);
       this.array = array;
@@ -6625,6 +6668,7 @@ public class Script {
     private final Context enclosingContext; // for resolving variables
     final ClassMethodName classMethodName;
     private Object returnValue = NOT_ASSIGNED; // NOT_ASSIGNED when no return value yet.
+    private int pendingJumpTarget = -1; // -1 when no pending break/continue jump.
     private Object ctorResult; // Non-null if this is a ctor.
     private boolean isGenerator = false;
 
@@ -6895,6 +6939,25 @@ public class Script {
 
     public Object returnValue() {
       return hasReturnValue() ? returnValue : null;
+    }
+
+    public void setPendingJumpTarget(int target) {
+      this.pendingJumpTarget = target;
+    }
+
+    public boolean hasPendingJumpTarget() {
+      return pendingJumpTarget != -1;
+    }
+
+    public int takePendingJumpTarget() {
+      int target = pendingJumpTarget;
+      pendingJumpTarget = -1;
+      return target;
+    }
+
+    public void clearPendingControlFlow() {
+      returnValue = NOT_ASSIGNED;
+      pendingJumpTarget = -1;
     }
   }
 }

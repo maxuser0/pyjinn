@@ -47,10 +47,11 @@ class Compiler {
   // If non-null, called with values of expression statements in global context.
   private final Consumer<Object> globalExpressionHandler;
 
+  private record CleanupBlock(DeferredJumpList jumpsToCleanup, int loopDepth) {}
+
   private final boolean withinFunction;
   private final Deque<LoopState> loops = new ArrayDeque<>();
-  private final Deque<DeferredJumpList> jumpsToFinallyFromReturnsInTryBlockStack =
-      new ArrayDeque<>();
+  private final Deque<CleanupBlock> cleanupBlocks = new ArrayDeque<>();
   private int lineno = -1;
 
   private Compiler(Consumer<Object> globalExpressionHandler, boolean withinFunction) {
@@ -150,6 +151,8 @@ class Compiler {
       compileForBlock(forBlock, code);
     } else if (statement instanceof TryBlock tryBlock) {
       compileTryBlock(tryBlock, code);
+    } else if (statement instanceof WithBlock withBlock) {
+      compileWithBlock(withBlock, code);
     } else if (statement instanceof FunctionDef function) {
       compileFunctionDef(function, code);
     } else if (statement instanceof ClassDef classDef) {
@@ -178,9 +181,12 @@ class Compiler {
   }
 
   private void compileAssignment(Assignment assign, Code code) {
-    Expression lhs = assign.lhs();
+    compileExpression(assign.rhs(), code);
+    compileStoreToTarget(assign.lhs(), assign.lineno(), code);
+  }
+
+  private void compileStoreToTarget(Expression lhs, int targetLineno, Code code) {
     if (lhs instanceof Identifier identifier) {
-      compileExpression(assign.rhs(), code);
       var name = identifier.name();
       Integer index = code.variableNameToIndex.apply(name);
       if (index != null) {
@@ -189,18 +195,15 @@ class Compiler {
         code.addInstruction(lineno, new Instruction.StoreToVariableByName(name));
       }
     } else if (lhs instanceof FieldAccess fieldAccess) {
-      compileExpression(assign.rhs(), code);
       compileExpression(fieldAccess.object(), code);
       code.addInstruction(lineno, new Instruction.StoreToField(fieldAccess.field().name()));
     } else if (lhs instanceof ArrayIndex arrayIndex) {
-      compileExpression(assign.rhs(), code);
       compileExpression(arrayIndex.array(), code);
       compileExpression(arrayIndex.index(), code);
       code.addInstruction(lineno, new Instruction.StoreToArrayIndex());
       // Pop ignored value from StoreToArrayIndex for consistency with __setitem__().
       code.addInstruction(lineno, new Instruction.PopData());
     } else if (lhs instanceof TupleLiteral lhsTuple) {
-      compileExpression(assign.rhs(), code);
       int[] lhsIndices = new int[lhsTuple.elements().size()];
       for (int i = 0; i < lhsTuple.elements().size(); i++) {
         var name = ((Identifier) lhsTuple.elements().get(i)).name();
@@ -223,8 +226,7 @@ class Compiler {
       }
     } else {
       throw new IllegalArgumentException(
-          "Cannot assign to %s (line %d)"
-              .formatted(lhs.getClass().getSimpleName(), assign.lineno()));
+          "Cannot assign to %s (line %d)".formatted(lhs.getClass().getSimpleName(), targetLineno));
     }
   }
 
@@ -369,6 +371,52 @@ class Compiler {
     code.addInstruction(lineno, new Instruction.PopData()); // [7]
   }
 
+  private static int computeStackDepth(Code code, int upToInstruction) {
+    var instructions = code.instructions();
+    int stackDepth = 0;
+    for (int i = 0; i < upToInstruction; ++i) {
+      if (instructions.get(i) == null) {
+        throw new RuntimeException(
+            "Instruction at index "
+                + i
+                + " is null:\n"
+                + instructions.toStringWithInstructionPointer(i));
+      }
+      stackDepth += instructions.get(i).stackOffset();
+    }
+    return stackDepth;
+  }
+
+  private int countForLoopsBetween(int lowerDepthExclusive, int upperDepthInclusive) {
+    int depth = loops.size();
+    int count = 0;
+    for (var loop : loops) {
+      if (depth > lowerDepthExclusive
+          && depth <= upperDepthInclusive
+          && loop.type == LoopType.FOR) {
+        ++count;
+      }
+      --depth;
+    }
+    return count;
+  }
+
+  private void emitExitCleanupBlock(int thisLoopDepth, Code code) {
+    if (!cleanupBlocks.isEmpty()) {
+      var outer = cleanupBlocks.peek();
+      boolean chainPendingJumpToOuter = outer.loopDepth == thisLoopDepth;
+      int forLoopsToPopOnReturn = countForLoopsBetween(outer.loopDepth, thisLoopDepth);
+      outer.jumpsToCleanup.createDeferredJump(
+          lineno,
+          new Instruction.ExitFinallyBlock.Placeholder(
+              chainPendingJumpToOuter, forLoopsToPopOnReturn));
+    } else {
+      int forLoopsToPopOnReturn = countForLoopsBetween(0, thisLoopDepth);
+      code.addInstruction(
+          lineno, new Instruction.ExitFinallyBlock(-1, false, forLoopsToPopOnReturn));
+    }
+  }
+
   private void compileTryBlock(TryBlock tryBlock, Code code) {
     var instructions = code.instructions();
     boolean hasFinally = tryBlock.finallyBlock().isPresent();
@@ -378,28 +426,18 @@ class Compiler {
     int numHandlers = exceptionHandlers.size();
 
     int blockStart = instructions.size();
-    int initialStackDepth = 0;
-    for (int i = 0; i < blockStart; ++i) {
-      if (instructions.get(i) == null) {
-        throw new RuntimeException(
-            "Instruction at index "
-                + i
-                + " is null:\n"
-                + instructions.toStringWithInstructionPointer(i));
-      }
-      initialStackDepth += instructions.get(i).stackOffset();
-    }
+    int initialStackDepth = computeStackDepth(code, blockStart);
+    int currentLoopDepth = loops.size();
 
-    // Track try blocks with finally clauses for checking whether to treat return statements as
-    // provisional returns which need to be followed by code in the following finally block.
+    // Track try blocks with finally clauses for unwinding return/break/continue through finally.
     if (hasFinally) {
-      jumpsToFinallyFromReturnsInTryBlockStack.push(jumpsToFinally);
+      cleanupBlocks.push(new CleanupBlock(jumpsToFinally, currentLoopDepth));
     }
 
     compileStatement(tryBlock.tryBody(), code);
 
     if (hasFinally) {
-      jumpsToFinallyFromReturnsInTryBlockStack.pop();
+      cleanupBlocks.pop();
     }
 
     int blockEnd = instructions.size();
@@ -460,10 +498,73 @@ class Compiler {
           Code.ExceptionClause.FINALLY);
       jumpsToFinally.finalizeJumps();
       compileStatement(tryBlock.finallyBlock().get(), code);
-      code.addInstruction(lineno, new Instruction.ExitFinallyBlock());
+      emitExitCleanupBlock(currentLoopDepth, code);
     } else {
       jumpsPastExceptionHandlers.finalizeJumps();
     }
+  }
+
+  private void compileWithBlock(WithBlock withBlock, Code code) {
+    compileWithItems(
+        withBlock.filename(), withBlock.lineno(), withBlock.items(), 0, withBlock.body(), code);
+  }
+
+  private void compileWithItems(
+      String filename,
+      int withLineno,
+      List<WithItem> items,
+      int itemIndex,
+      Statement body,
+      Code code) {
+    if (itemIndex >= items.size()) {
+      compileStatement(body, code);
+      return;
+    }
+
+    var item = items.get(itemIndex);
+    var instructions = code.instructions();
+
+    // Evaluate context manager expression -> pushes mgr (stack depth: D + 1).
+    compileExpression(item.contextExpr(), code);
+    int mgrStackDepth = computeStackDepth(code, instructions.size());
+
+    // Validate __enter__/__exit__ and invoke mgr.__enter__() -> pushes enter result (depth: D + 2).
+    code.addInstruction(withLineno, new Instruction.WithEnter(filename, withLineno));
+
+    // Protected range starts after __enter__() succeeds (includes optional_vars assignment).
+    int blockStart = instructions.size();
+    int currentLoopDepth = loops.size();
+    var jumpsToCleanup = new DeferredJumpList(code);
+    cleanupBlocks.push(new CleanupBlock(jumpsToCleanup, currentLoopDepth));
+
+    if (item.optionalVars().isPresent()) {
+      compileStoreToTarget(item.optionalVars().get(), withLineno, code);
+    } else {
+      code.addInstruction(withLineno, new Instruction.PopData());
+    }
+
+    compileWithItems(filename, withLineno, items, itemIndex + 1, body, code);
+
+    cleanupBlocks.pop();
+    int blockEnd = instructions.size();
+
+    // Normal exit path (also target for return/break/continue inside body).
+    jumpsToCleanup.finalizeJumps();
+    code.addInstruction(withLineno, new Instruction.WithExitNormal(filename, withLineno));
+    code.addInstruction(withLineno, new Instruction.PopData());
+    emitExitCleanupBlock(currentLoopDepth, code);
+
+    var jumpPastExceptionHandler = new Instruction.Jump.Placeholder();
+    int jumpPastSource = code.addInstruction(withLineno, jumpPastExceptionHandler);
+
+    // Exceptional exit path.
+    int exceptionHandlerStart = instructions.size();
+    code.registerExceptionalJump(
+        blockStart, blockEnd, mgrStackDepth, exceptionHandlerStart, Code.ExceptionClause.FINALLY);
+    code.addInstruction(withLineno, new Instruction.WithExitException(filename, withLineno));
+    code.addInstruction(withLineno, new Instruction.WithFinishException());
+
+    instructions.set(jumpPastSource, jumpPastExceptionHandler.createJumpTo(instructions.size()));
   }
 
   private void compileFunctionDef(FunctionDef functionDef, Code code) {
@@ -550,11 +651,28 @@ class Compiler {
   }
 
   private void compileContinueStatement(Continue continueStatement, Code code) {
-    code.addInstruction(lineno, new Instruction.Jump(continueTarget()));
+    int target = continueTarget();
+    if (!cleanupBlocks.isEmpty() && cleanupBlocks.peek().loopDepth == loops.size()) {
+      code.addInstruction(lineno, new Instruction.SetPendingJump(target));
+      cleanupBlocks
+          .peek()
+          .jumpsToCleanup
+          .createDeferredJump(lineno, new Instruction.Jump.Placeholder());
+    } else {
+      code.addInstruction(lineno, new Instruction.Jump(target));
+    }
   }
 
   private void compileBreakStatement(Break breakStatement) {
-    addBreak(new Instruction.Jump.Placeholder());
+    if (!cleanupBlocks.isEmpty() && cleanupBlocks.peek().loopDepth == loops.size()) {
+      addBreak(new Instruction.SetPendingJump.Placeholder());
+      cleanupBlocks
+          .peek()
+          .jumpsToCleanup
+          .createDeferredJump(lineno, new Instruction.Jump.Placeholder());
+    } else {
+      addBreak(new Instruction.Jump.Placeholder());
+    }
   }
 
   private void compileReturnStatement(ReturnStatement returnStatement, Code code) {
@@ -562,11 +680,13 @@ class Compiler {
       throw new IllegalStateException("'return' outside function");
     }
 
-    // Pop iterator from data stack for each enclosing `for` loop. But don't pop or close the loops
-    // because there can be instructions following this return statement along other branches.
-    loops.stream()
-        .filter(loop -> loop.type == LoopType.FOR)
-        .forEach(loop -> code.addInstruction(lineno, new Instruction.PopData()));
+    // Pop iterator from data stack for each enclosing `for` loop inside the innermost cleanup
+    // block (if any); iterators outside cleanup blocks are popped when those cleanups finish.
+    int lowerLoopDepth = cleanupBlocks.isEmpty() ? 0 : cleanupBlocks.peek().loopDepth;
+    int innerForLoops = countForLoopsBetween(lowerLoopDepth, loops.size());
+    for (int i = 0; i < innerForLoops; ++i) {
+      code.addInstruction(lineno, new Instruction.PopData());
+    }
 
     var returnValue = returnStatement.returnValue();
     if (returnValue == null) {
@@ -574,12 +694,13 @@ class Compiler {
     } else {
       compileExpression(returnValue, code);
     }
-    if (jumpsToFinallyFromReturnsInTryBlockStack.isEmpty()) {
+    if (cleanupBlocks.isEmpty()) {
       code.addInstruction(lineno, new Instruction.FunctionReturn());
     } else {
       code.addInstruction(lineno, new Instruction.ProvisionalReturn());
-      jumpsToFinallyFromReturnsInTryBlockStack
+      cleanupBlocks
           .peek()
+          .jumpsToCleanup
           .createDeferredJump(lineno, new Instruction.Jump.Placeholder());
     }
   }

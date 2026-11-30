@@ -7,7 +7,6 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonPrimitive;
 import java.util.Optional;
 import org.antlr.v4.runtime.CharStream;
 import org.antlr.v4.runtime.CharStreams;
@@ -101,14 +100,37 @@ class PythonJsonVisitor extends PythonParserBaseVisitor<JsonElement> {
       return visitWhile_stmt(ctx.while_stmt());
     }
 
-    // TODO(maxuser): Support these statement types:
     if (ctx.try_stmt() != null) {
       return visitTry_stmt(ctx.try_stmt());
     }
     if (ctx.with_stmt() != null) {
-      TODO.addProperty("TODO", "WithStmt");
+      return visitWith_stmt(ctx.with_stmt());
     }
     return TODO;
+  }
+
+  @Override
+  public JsonElement visitWith_stmt(PythonParser.With_stmtContext ctx) {
+    var node = createNode(ctx, ctx.ASYNC() == null ? "With" : "AsyncWith");
+    var items = new JsonArray();
+    for (var withItem : ctx.with_item()) {
+      items.add(visitWith_item(withItem));
+    }
+    node.add("items", items);
+    node.add("body", visitBlock(ctx.block()));
+    return node;
+  }
+
+  @Override
+  public JsonElement visitWith_item(PythonParser.With_itemContext ctx) {
+    var item = createNode("withitem");
+    item.add("context_expr", visitExpression(ctx.expression()));
+    if (ctx.star_target() != null) {
+      item.add("optional_vars", visitStar_target(ctx.star_target()));
+    } else {
+      item.add("optional_vars", JsonNull.INSTANCE);
+    }
+    return item;
   }
 
   @Override
@@ -713,13 +735,11 @@ class PythonJsonVisitor extends PythonParserBaseVisitor<JsonElement> {
         handle_tprimary_and_slices(ctx.t_primary(), ctx.slices(), ctx.NAME());
     if (optionalResult.isPresent()) {
       return optionalResult.get();
+    } else if (ctx.star_atom() != null) {
+      return visitStar_atom(ctx.star_atom());
     } else {
       var node = createNode(ctx, "Name");
-      if (ctx.star_atom() != null) {
-        node.add("id", visitStar_atom(ctx.star_atom()));
-      } else {
-        node.addProperty("id", ctx.NAME().getText());
-      }
+      node.addProperty("id", ctx.NAME().getText());
       return node;
     }
   }
@@ -750,7 +770,33 @@ class PythonJsonVisitor extends PythonParserBaseVisitor<JsonElement> {
 
   @Override
   public JsonElement visitStar_atom(PythonParser.Star_atomContext ctx) {
-    return new JsonPrimitive(ctx.NAME().getSymbol().getText());
+    if (ctx.NAME() != null) {
+      var node = createNode(ctx, "Name");
+      node.addProperty("id", ctx.NAME().getSymbol().getText());
+      return node;
+    } else if (ctx.target_with_star_atom() != null) {
+      return visitTarget_with_star_atom(ctx.target_with_star_atom());
+    } else if (ctx.star_targets_tuple_seq() != null) {
+      var node = createNode(ctx, "Tuple");
+      var elts = new JsonArray();
+      for (var target : ctx.star_targets_tuple_seq().star_target()) {
+        elts.add(visitStar_target(target));
+      }
+      node.add("elts", elts);
+      return node;
+    } else if (ctx.star_targets_list_seq() != null) {
+      var node = createNode(ctx, "List");
+      var elts = new JsonArray();
+      for (var target : ctx.star_targets_list_seq().star_target()) {
+        elts.add(visitStar_target(target));
+      }
+      node.add("elts", elts);
+      return node;
+    } else {
+      var node = createNode(ctx, ctx.getStart().getText().equals("(") ? "Tuple" : "List");
+      node.add("elts", new JsonArray());
+      return node;
+    }
   }
 
   @Override

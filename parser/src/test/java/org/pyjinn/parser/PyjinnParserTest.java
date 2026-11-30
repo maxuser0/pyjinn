@@ -2554,6 +2554,67 @@ class PyjinnParserTest {
     assertEquals("int", def0.get("typename").getAsString());
   }
 
+  @Test
+  void withStatement() throws Exception {
+    var parserOutput = parseTrees("with ctx():\n  pass");
+    var ast = parserOutput.jsonAst();
+
+    var withNode = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("With", withNode.get("type").getAsString());
+    assertEquals(1, withNode.get("lineno").getAsInt());
+
+    var items = withNode.get("items").getAsJsonArray();
+    assertEquals(1, items.size());
+
+    var item0 = items.get(0).getAsJsonObject();
+    assertEquals("withitem", item0.get("type").getAsString());
+    assertEquals("Call", item0.get("context_expr").getAsJsonObject().get("type").getAsString());
+    assertTrue(item0.get("optional_vars").isJsonNull());
+
+    var body = withNode.get("body").getAsJsonArray();
+    assertEquals(1, body.size());
+    assertEquals("Pass", body.get(0).getAsJsonObject().get("type").getAsString());
+  }
+
+  @Test
+  void withStatementMultipleItemsAndTargets() throws Exception {
+    var parserOutput = parseTrees("with a() as x, b() as (y, z):\n  pass");
+    var ast = parserOutput.jsonAst();
+
+    var withNode = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("With", withNode.get("type").getAsString());
+
+    var items = withNode.get("items").getAsJsonArray();
+    assertEquals(2, items.size());
+
+    var item0 = items.get(0).getAsJsonObject();
+    assertEquals("withitem", item0.get("type").getAsString());
+    assertName("x", item0.get("optional_vars"));
+
+    var item1 = items.get(1).getAsJsonObject();
+    assertEquals("withitem", item1.get("type").getAsString());
+    var tupleTarget = item1.get("optional_vars").getAsJsonObject();
+    assertEquals("Tuple", tupleTarget.get("type").getAsString());
+    var elts = tupleTarget.get("elts").getAsJsonArray();
+    assertEquals(2, elts.size());
+    assertName("y", elts.get(0));
+    assertName("z", elts.get(1));
+  }
+
+  @Test
+  void withStatementParenthesized() throws Exception {
+    var parserOutput = parseTrees("with (\n  a() as x,\n  b() as y,\n):\n  pass");
+    var ast = parserOutput.jsonAst();
+
+    var withNode = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("With", withNode.get("type").getAsString());
+
+    var items = withNode.get("items").getAsJsonArray();
+    assertEquals(2, items.size());
+    assertName("x", items.get(0).getAsJsonObject().get("optional_vars"));
+    assertName("y", items.get(1).getAsJsonObject().get("optional_vars"));
+  }
+
   private JsonElement getSingletonStatement(JsonElement astRoot) {
     var module = astRoot.getAsJsonObject();
     assertEquals("Module", module.get("type").getAsString());

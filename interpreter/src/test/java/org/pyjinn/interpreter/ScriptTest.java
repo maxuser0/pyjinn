@@ -1826,6 +1826,449 @@ public class ScriptTest {
     assertEquals(true, env.get("after_stream"));
   }
 
+  @Test
+  public void withStatementBasic() throws Exception {
+    execute(
+        """
+        events = []
+        exit_args = None
+
+        class CM:
+          def __init__(self, value):
+            self.value = value
+          def __enter__(self):
+            events.append("enter:" + self.value)
+            return self.value
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            global exit_args
+            exit_args = (exc_type, exc_val, exc_tb)
+            events.append("exit:" + self.value)
+            return False
+
+        with CM("a") as x:
+          events.append("body:" + x)
+
+        with CM("b"):
+          events.append("body:b")
+        """);
+    assertEquals(
+        new Script.PyjList(List.of("enter:a", "body:a", "exit:a", "enter:b", "body:b", "exit:b")),
+        getVariable("events"));
+    assertEquals("a", getVariable("x"));
+    assertEquals(Script.PyjTuple.of(null, null, null), getVariable("exit_args"));
+  }
+
+  @Test
+  public void withStatementTupleUnpackingAndTargets() throws Exception {
+    execute(
+        """
+        class PairCM:
+          def __enter__(self):
+            return (10, 20)
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            return False
+
+        class Box:
+          def __init__(self):
+            self.val = None
+
+        box = Box()
+        arr = [None]
+
+        with PairCM() as (a, b):
+          pair_sum = a + b
+
+        with PairCM() as box.val:
+          pass
+
+        with PairCM() as arr[0]:
+          pass
+        """);
+    assertEquals(30, getVariable("pair_sum"));
+    assertEquals(10, getVariable("a"));
+    assertEquals(20, getVariable("b"));
+    assertEquals(
+        Script.PyjTuple.of(10, 20), getVariable(Script.PyjObject.class, "box").__dict__.get("val"));
+    assertEquals(new Script.PyjList(List.of(Script.PyjTuple.of(10, 20))), getVariable("arr"));
+  }
+
+  @Test
+  public void withStatementExceptionPropagation() throws Exception {
+    execute(
+        """
+        events = []
+        seen_type = None
+        seen_val = None
+        seen_tb = "sentinel"
+
+        class CustomError:
+          def __init__(self, msg):
+            self.msg = msg
+
+        class CM:
+          def __enter__(self):
+            events.append("enter")
+            return self
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            global seen_type, seen_val, seen_tb
+            seen_type = exc_type
+            seen_val = exc_val
+            seen_tb = exc_tb
+            events.append("exit")
+            return False
+
+        caught_msg = None
+        try:
+          with CM():
+            events.append("body")
+            raise CustomError("boom")
+            events.append("unreachable")
+        except CustomError as e:
+          caught_msg = e.msg
+          events.append("caught")
+
+        type_matches = (seen_type == CustomError)
+        val_matches = (seen_val.msg == "boom")
+        tb_is_none = (seen_tb is None)
+        """);
+    assertEquals(
+        new Script.PyjList(List.of("enter", "body", "exit", "caught")), getVariable("events"));
+    assertEquals("boom", getVariable("caught_msg"));
+    assertEquals(true, getVariable("type_matches"));
+    assertEquals(true, getVariable("val_matches"));
+    assertEquals(true, getVariable("tb_is_none"));
+  }
+
+  @Test
+  public void withStatementExceptionSuppression() throws Exception {
+    execute(
+        """
+        events = []
+
+        class SuppressCM:
+          def __enter__(self):
+            events.append("enter")
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            events.append("exit:" + str(exc_type == Exception))
+            return True
+
+        with SuppressCM():
+          events.append("before_raise")
+          raise Exception("suppressed")
+          events.append("after_raise")
+        events.append("after_with")
+        """);
+    assertEquals(
+        new Script.PyjList(List.of("enter", "before_raise", "exit:True", "after_with")),
+        getVariable("events"));
+  }
+
+  @Test
+  public void withStatementErrorInEnterSkipsExit() throws Exception {
+    execute(
+        """
+        events = []
+
+        class BadEnterCM:
+          def __enter__(self):
+            events.append("enter")
+            raise Exception("enter failed")
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            events.append("exit")
+            return False
+
+        caught = False
+        try:
+          with BadEnterCM():
+            events.append("body")
+        except Exception:
+          caught = True
+        """);
+    assertEquals(new Script.PyjList(List.of("enter")), getVariable("events"));
+    assertEquals(true, getVariable("caught"));
+  }
+
+  @Test
+  public void withStatementErrorInExitReplacesOriginal() throws Exception {
+    execute(
+        """
+        class BadExitCM:
+          def __enter__(self):
+            return self
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            raise Exception("exit error")
+
+        caught_msg = None
+        try:
+          with BadExitCM():
+            raise Exception("body error")
+        except Exception as e:
+          caught_msg = e.getMessage()
+        """);
+    assertEquals("exit error", getVariable("caught_msg"));
+  }
+
+  @Test
+  public void withStatementMultipleItemsAndParenthesized() throws Exception {
+    execute(
+        """
+        events = []
+
+        class CM:
+          def __init__(self, name, fail_enter=False, suppress=False):
+            self.name = name
+            self.fail_enter = fail_enter
+            self.suppress = suppress
+          def __enter__(self):
+            events.append("enter:" + self.name)
+            if self.fail_enter:
+              raise Exception("fail:" + self.name)
+            return self.name
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            events.append("exit:" + self.name + ":" + str(exc_type is not None))
+            return self.suppress
+
+        with (
+          CM("1") as a,
+          CM("2") as b,
+        ):
+          events.append("body:" + a + b)
+
+        # Second __enter__ raises; first __exit__ must still run and can suppress it.
+        with CM("3", suppress=True), CM("4", fail_enter=True):
+          events.append("unreachable")
+        events.append("done")
+        """);
+    assertEquals(
+        new Script.PyjList(
+            List.of(
+                "enter:1",
+                "enter:2",
+                "body:12",
+                "exit:2:False",
+                "exit:1:False",
+                "enter:3",
+                "enter:4",
+                "exit:3:True",
+                "done")),
+        getVariable("events"));
+  }
+
+  @Test
+  public void withStatementNestedInnerSuppresses() throws Exception {
+    execute(
+        """
+        events = []
+
+        class CM:
+          def __init__(self, name, suppress=False):
+            self.name = name
+            self.suppress = suppress
+          def __enter__(self):
+            events.append("enter:" + self.name)
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            events.append("exit:" + self.name + ":" + str(exc_type is not None))
+            return self.suppress
+
+        with CM("outer"):
+          with CM("inner", suppress=True):
+            raise Exception("boom")
+          events.append("after_inner")
+        """);
+    assertEquals(
+        new Script.PyjList(
+            List.of(
+                "enter:outer",
+                "enter:inner",
+                "exit:inner:True",
+                "after_inner",
+                "exit:outer:False")),
+        getVariable("events"));
+  }
+
+  @Test
+  public void withStatementReturnUnwinding() throws Exception {
+    execute(
+        """
+        events = []
+
+        class CM:
+          def __init__(self, name, fail_exit=False):
+            self.name = name
+            self.fail_exit = fail_exit
+          def __enter__(self):
+            events.append("enter:" + self.name)
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            events.append("exit:" + self.name)
+            if self.fail_exit:
+              raise Exception("exit_boom")
+            return False
+
+        def nested_return():
+          with CM("a"), CM("b"):
+            return 42
+
+        def return_in_for_inside_with():
+          with CM("outer"):
+            for i in range(3):
+              with CM("inner_" + str(i)):
+                if i == 1:
+                  return 99
+
+        def return_aborted_by_exit_exception():
+          try:
+            with CM("bad", fail_exit=True):
+              return 1
+          except Exception:
+            events.append("caught_exit_boom")
+          return 2
+
+        r1 = nested_return()
+        r2 = return_in_for_inside_with()
+        r3 = return_aborted_by_exit_exception()
+        """);
+    assertEquals(42, getVariable("r1"));
+    assertEquals(99, getVariable("r2"));
+    assertEquals(2, getVariable("r3"));
+    assertEquals(
+        new Script.PyjList(
+            List.of(
+                "enter:a",
+                "enter:b",
+                "exit:b",
+                "exit:a",
+                "enter:outer",
+                "enter:inner_0",
+                "exit:inner_0",
+                "enter:inner_1",
+                "exit:inner_1",
+                "exit:outer",
+                "enter:bad",
+                "exit:bad",
+                "caught_exit_boom")),
+        getVariable("events"));
+  }
+
+  @Test
+  public void withStatementBreakAndContinue() throws Exception {
+    execute(
+        """
+        events = []
+
+        class CM:
+          def __init__(self, name):
+            self.name = name
+          def __enter__(self):
+            events.append("enter:" + self.name)
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            events.append("exit:" + self.name)
+            return False
+
+        with CM("outer"):
+          for i in range(4):
+            with CM("a" + str(i)), CM("b" + str(i)):
+              if i == 1:
+                continue
+              if i == 2:
+                break
+              events.append("body:" + str(i))
+          events.append("after_loop")
+        """);
+    assertEquals(
+        new Script.PyjList(
+            List.of(
+                "enter:outer",
+                "enter:a0",
+                "enter:b0",
+                "body:0",
+                "exit:b0",
+                "exit:a0",
+                "enter:a1",
+                "enter:b1",
+                "exit:b1",
+                "exit:a1",
+                "enter:a2",
+                "enter:b2",
+                "exit:b2",
+                "exit:a2",
+                "after_loop",
+                "exit:outer")),
+        getVariable("events"));
+  }
+
+  @Test
+  public void withStatementMissingProtocolThrows() throws Exception {
+    execute(
+        """
+        enter_called = False
+
+        class MissingExit:
+          def __enter__(self):
+            global enter_called
+            enter_called = True
+
+        caught_int = False
+        try:
+          with 123:
+            pass
+        except Exception:
+          caught_int = True
+
+        caught_missing_exit = False
+        try:
+          with MissingExit():
+            pass
+        except Exception:
+          caught_missing_exit = True
+        """);
+    assertEquals(true, getVariable("caught_int"));
+    assertEquals(true, getVariable("caught_missing_exit"));
+    assertEquals(false, getVariable("enter_called"));
+  }
+
+  @Test
+  public void withStatementSequentialAndTryInteraction() throws Exception {
+    execute(
+        """
+        events = []
+
+        class CM:
+          def __init__(self, name):
+            self.name = name
+          def __enter__(self):
+            events.append("enter:" + self.name)
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            events.append("exit:" + self.name)
+            return False
+
+        def run():
+          with CM("1"):
+            try:
+              raise Exception("inner")
+            except Exception:
+              events.append("caught_inner")
+          with CM("2"):
+            events.append("body_2")
+          try:
+            raise Exception("after")
+          except Exception:
+            events.append("caught_after")
+
+        run()
+        """);
+    assertEquals(
+        new Script.PyjList(
+            List.of(
+                "enter:1",
+                "caught_inner",
+                "exit:1",
+                "enter:2",
+                "body_2",
+                "exit:2",
+                "caught_after")),
+        getVariable("events"));
+  }
+
   private Object getVariable(String variableName) {
     return getVariable(Object.class, variableName);
   }

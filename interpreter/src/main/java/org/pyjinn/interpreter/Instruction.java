@@ -65,7 +65,7 @@ sealed interface Instruction {
 
     @Override
     public int stackOffset() {
-      return 1;
+      return 0;
     }
   }
 
@@ -1312,19 +1312,184 @@ sealed interface Instruction {
     }
   }
 
-  /** Rethrows the active exception or returns the provisional return value, if they exist. */
-  record ExitFinallyBlock() implements Instruction {
+  /** Rethrows the active exception or completes a pending return/break/continue, if present. */
+  record ExitFinallyBlock(
+      int outerCleanupTarget, boolean chainPendingJumpToOuter, int forLoopsToPopOnReturn)
+      implements Instruction {
+    record Placeholder(boolean chainPendingJumpToOuter, int forLoopsToPopOnReturn)
+        implements JumpPlaceholder {
+      @Override
+      public Instruction createJumpTo(int jumpTarget) {
+        return new ExitFinallyBlock(jumpTarget, chainPendingJumpToOuter, forLoopsToPopOnReturn);
+      }
+    }
+
     @Override
     public Context execute(Context context) {
       if (context.exception != null) {
         throw context.exception;
       } else if (context.hasReturnValue()) {
-        context.pushData(context.returnValue());
-        return FunctionReturn.returnToCallingContext(context);
+        for (int i = 0; i < forLoopsToPopOnReturn; ++i) {
+          context.popData();
+        }
+        if (outerCleanupTarget != -1) {
+          context.ip = outerCleanupTarget;
+          return context;
+        } else {
+          context.pushData(context.returnValue());
+          return FunctionReturn.returnToCallingContext(context);
+        }
+      } else if (context.hasPendingJumpTarget()) {
+        if (chainPendingJumpToOuter && outerCleanupTarget != -1) {
+          context.ip = outerCleanupTarget;
+          return context;
+        } else {
+          context.ip = context.takePendingJumpTarget();
+          return context;
+        }
       } else {
         ++context.ip;
         return context;
       }
+    }
+  }
+
+  record SetPendingJump(int jumpTarget) implements Instruction {
+    record Placeholder() implements JumpPlaceholder {
+      @Override
+      public Instruction createJumpTo(int jumpTarget) {
+        return new SetPendingJump(jumpTarget);
+      }
+    }
+
+    @Override
+    public Context execute(Context context) {
+      context.setPendingJumpTarget(jumpTarget);
+      ++context.ip;
+      return context;
+    }
+  }
+
+  record WithEnter(String filename, int lineno) implements Instruction {
+    @Override
+    public Context execute(Context context) {
+      var manager = context.peekData();
+      var enterMethod = getSpecialMethod(manager, "__enter__");
+      var exitMethod = getSpecialMethod(manager, "__exit__");
+      if (enterMethod == null || exitMethod == null) {
+        throw new IllegalArgumentException(
+            "'%s' object does not support the context manager protocol"
+                .formatted(Script.getSimpleTypeName(manager)));
+      }
+      return invokeSpecialMethod(filename, lineno, context, enterMethod, new Object[] {manager});
+    }
+
+    @Override
+    public int stackOffset() {
+      return 1;
+    }
+
+    static Function getSpecialMethod(Object object, String methodName) {
+      if (object instanceof PyjObject pyjObject && pyjObject.__class__ != null) {
+        return pyjObject.__class__.instanceMethods.get(methodName);
+      }
+      return null;
+    }
+
+    static Context invokeSpecialMethod(
+        String filename, int lineno, Context context, Function method, Object[] args) {
+      if (method instanceof BoundFunction boundFunction) {
+        return FunctionCall.executeCompiledFunction(filename, lineno, context, boundFunction, args);
+      }
+      if (method instanceof IncrementalFunction incrementalFunction) {
+        return incrementalFunction.enter(context, args);
+      }
+      try {
+        context.enterFunction(filename, lineno);
+        context.pushData(method.call(context.env(), args));
+        ++context.ip;
+        return context;
+      } finally {
+        context.leaveFunction();
+      }
+    }
+  }
+
+  record WithExitNormal(String filename, int lineno) implements Instruction {
+    @Override
+    public Context execute(Context context) {
+      var manager = context.popData();
+      var exitMethod = WithEnter.getSpecialMethod(manager, "__exit__");
+      if (exitMethod == null) {
+        throw new IllegalArgumentException(
+            "'%s' object does not support the context manager protocol"
+                .formatted(Script.getSimpleTypeName(manager)));
+      }
+      return WithEnter.invokeSpecialMethod(
+          filename, lineno, context, exitMethod, new Object[] {manager, null, null, null});
+    }
+
+    @Override
+    public int stackOffset() {
+      return 0;
+    }
+  }
+
+  record WithExitException(String filename, int lineno) implements Instruction {
+    @Override
+    public Context execute(Context context) {
+      if (context.exception == null) {
+        throw new IllegalStateException(
+            "Trying to exit 'with' block on exception with no active exception in this context");
+      }
+      var manager = context.popData();
+      var activeException = context.exception;
+      context.exception = null;
+      context.pushData(activeException);
+
+      var exitMethod = WithEnter.getSpecialMethod(manager, "__exit__");
+      if (exitMethod == null) {
+        throw new IllegalArgumentException(
+            "'%s' object does not support the context manager protocol"
+                .formatted(Script.getSimpleTypeName(manager)));
+      }
+
+      var unwrapped = PyjException.unwrap(activeException);
+      final Object excType;
+      if (unwrapped instanceof PyjObject pyjObject) {
+        excType = pyjObject.__class__;
+      } else if (unwrapped == null) {
+        excType = null;
+      } else {
+        excType = JavaClass.of(unwrapped.getClass());
+      }
+
+      return WithEnter.invokeSpecialMethod(
+          filename, lineno, context, exitMethod, new Object[] {manager, excType, unwrapped, null});
+    }
+
+    @Override
+    public int stackOffset() {
+      return 0;
+    }
+  }
+
+  record WithFinishException() implements Instruction {
+    @Override
+    public Context execute(Context context) {
+      var exitResult = context.popData();
+      var stashedException = (RuntimeException) context.popData();
+      if (Script.convertToBool(exitResult)) {
+        ++context.ip;
+        return context;
+      } else {
+        throw stashedException;
+      }
+    }
+
+    @Override
+    public int stackOffset() {
+      return 0;
     }
   }
 
