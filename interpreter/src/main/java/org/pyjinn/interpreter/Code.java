@@ -45,6 +45,7 @@ public class Code {
       int startInstruction,
       int endInstruction,
       int initialStackDepth,
+      int cleanupDepth,
       int jumpTarget,
       ExceptionClause clauseType) {}
 
@@ -139,11 +140,17 @@ public class Code {
       int startInstruction,
       int endInstruction,
       int initialStackDepth,
+      int cleanupDepth,
       int jumpTarget,
       ExceptionClause clauseType) {
     jumpTable.add(
         new ExceptionalJump(
-            startInstruction, endInstruction, initialStackDepth, jumpTarget, clauseType));
+            startInstruction,
+            endInstruction,
+            initialStackDepth,
+            cleanupDepth,
+            jumpTarget,
+            clauseType));
   }
 
   /**

@@ -2269,6 +2269,279 @@ public class ScriptTest {
         getVariable("events"));
   }
 
+  @Test
+  public void withStatementInsideFinallyAndBareExcept() throws Exception {
+    execute(
+        """
+        events = []
+
+        class CM:
+          def __init__(self, name, suppress=False):
+            self.name = name
+            self.suppress = suppress
+          def __enter__(self):
+            events.append("enter:" + self.name)
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            events.append("exit:" + self.name)
+            return self.suppress
+
+        def return_with_cm_in_finally():
+          try:
+            return 42
+          finally:
+            with CM("fin_ret"):
+              events.append("in_fin_ret")
+            events.append("after_fin_ret")
+
+        r1 = return_with_cm_in_finally()
+
+        caught_outer = None
+        try:
+          try:
+            raise Exception("outer_boom")
+          finally:
+            with CM("fin_exc"):
+              events.append("in_fin_exc")
+            with CM("fin_suppress", suppress=True):
+              raise Exception("inner_boom")
+            events.append("after_fin_exc")
+        except Exception as e:
+          caught_outer = e.getMessage()
+
+        try:
+          raise Exception("bare_err")
+        except:
+          with CM("bare"):
+            events.append("in_bare")
+          events.append("after_bare")
+        """);
+    assertEquals(42, getVariable("r1"));
+    assertEquals("outer_boom", getVariable("caught_outer"));
+    assertEquals(
+        new Script.PyjList(
+            List.of(
+                "enter:fin_ret",
+                "in_fin_ret",
+                "exit:fin_ret",
+                "after_fin_ret",
+                "enter:fin_exc",
+                "in_fin_exc",
+                "exit:fin_exc",
+                "enter:fin_suppress",
+                "exit:fin_suppress",
+                "after_fin_exc",
+                "enter:bare",
+                "in_bare",
+                "exit:bare",
+                "after_bare")),
+        getVariable("events"));
+  }
+
+  @Test
+  public void withStatementNestedFinallyUnwindingAndExceptions() throws Exception {
+    execute(
+        """
+        events = []
+
+        class CM:
+          def __init__(self, name):
+            self.name = name
+          def __enter__(self):
+            events.append("enter:" + self.name)
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            events.append("exit:" + self.name)
+            return False
+
+        class BadExitCM:
+          def __enter__(self):
+            pass
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            raise Exception("bad_exit")
+
+        def caught_bad_exit_in_finally_preserves_return():
+          try:
+            return 42
+          finally:
+            try:
+              with BadExitCM():
+                pass
+            except Exception:
+              events.append("caught_bad_exit")
+
+        def finally_raise_aborts_pending_return():
+          try:
+            try:
+              return 1
+            finally:
+              raise Exception("finally_boom")
+          except Exception:
+            events.append("caught_finally_boom")
+          with CM("after_abort"):
+            pass
+          return 2
+
+        def break_in_except_runs_finally_and_with():
+          for i in range(3):
+            with CM("loop_" + str(i)):
+              try:
+                raise Exception("boom")
+              except Exception:
+                break
+              finally:
+                events.append("finally_" + str(i))
+
+        def inner_loop_break_in_finally_preserves_outer_break():
+          for i in range(3):
+            events.append("outer:" + str(i))
+            try:
+              if i == 0:
+                break
+            finally:
+              for j in range(2):
+                with CM("inner_" + str(j)):
+                  if j == 0:
+                    break
+
+        def override_return_in_finally():
+          with CM("top"):
+            for i in range(3):
+              try:
+                return 10
+              finally:
+                with CM("override"):
+                  return 20
+
+        r1 = caught_bad_exit_in_finally_preserves_return()
+        r2 = finally_raise_aborts_pending_return()
+        break_in_except_runs_finally_and_with()
+        inner_loop_break_in_finally_preserves_outer_break()
+        r3 = override_return_in_finally()
+        """);
+    assertEquals(42, getVariable("r1"));
+    assertEquals(2, getVariable("r2"));
+    assertEquals(20, getVariable("r3"));
+    assertEquals(
+        new Script.PyjList(
+            List.of(
+                "caught_bad_exit",
+                "caught_finally_boom",
+                "enter:after_abort",
+                "exit:after_abort",
+                "enter:loop_0",
+                "finally_0",
+                "exit:loop_0",
+                "outer:0",
+                "enter:inner_0",
+                "exit:inner_0",
+                "enter:top",
+                "enter:override",
+                "exit:override",
+                "exit:top")),
+        getVariable("events"));
+  }
+
+  @Test
+  public void withStatementStackDepthWithIfExprGeneratorsAndLoops() throws Exception {
+    execute(
+        """
+        events = []
+
+        class SuppressCM:
+          def __init__(self, name):
+            self.name = name
+          def __enter__(self):
+            events.append("enter:" + self.name)
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            events.append("exit:" + self.name)
+            return True
+
+        with (SuppressCM("cond_true") if True else SuppressCM("cond_false")):
+          len(1 // 0)
+
+        def gen():
+          yield 10
+          with SuppressCM("gen"):
+            yield 20
+            raise Exception("gen_boom")
+          yield 30
+
+        g = gen()
+        g_vals = [next(g), next(g), next(g)]
+
+        def deep_loops(early):
+          for a in [1]:
+            for b in [1]:
+              for c in [1]:
+                if early:
+                  return 0
+                with SuppressCM("deep"):
+                  len(1 // 0)
+          return 99
+
+        deep_res = deep_loops(False)
+
+        def return_expr_error_in_for():
+          seen = []
+          for x in [1, 2]:
+            seen.append(x)
+            try:
+              return 1 // 0
+            except Exception:
+              pass
+          return seen
+
+        for_seen = return_expr_error_in_for()
+        """);
+    assertEquals(new Script.PyjList(List.of(10, 20, 30)), getVariable("g_vals"));
+    assertEquals(99, getVariable("deep_res"));
+    assertEquals(new Script.PyjList(List.of(1, 2)), getVariable("for_seen"));
+    assertEquals(
+        new Script.PyjList(
+            List.of(
+                "enter:cond_true",
+                "exit:cond_true",
+                "enter:gen",
+                "exit:gen",
+                "enter:deep",
+                "exit:deep")),
+        getVariable("events"));
+  }
+
+  @Test
+  public void withStatementUnsupportedTargetsAndEdgeCases() throws Exception {
+    assertThrows(Script.ParseException.class, () -> execute("with cm() as (a, (b, c)):\n  pass"));
+    assertThrows(Script.ParseException.class, () -> execute("with cm() as (a, *b):\n  pass"));
+    assertThrows(Script.ParseException.class, () -> execute("with cm() as [a, b]:\n  pass"));
+
+    execute(
+        """
+        seen_exc_type = None
+
+        class SuppressCM:
+          def __enter__(self):
+            pass
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            global seen_exc_type
+            seen_exc_type = exc_type
+            return True
+
+        with SuppressCM():
+          raise None
+
+        is_none_type = (seen_exc_type == type(None))
+        """);
+    assertEquals(true, getVariable("is_none_type"));
+
+    var singleNullTuple = Script.PyjTuple.of((Object[]) null);
+    assertEquals(1, singleNullTuple.__len__());
+    assertNull(singleNullTuple.__getitem__(0));
+
+    Object[] backing = new Object[] {"a", "b"};
+    var copiedTuple = Script.PyjTuple.of(backing);
+    backing[0] = "mutated";
+    assertEquals("a", copiedTuple.__getitem__(0));
+  }
+
   private Object getVariable(String variableName) {
     return getVariable(Object.class, variableName);
   }

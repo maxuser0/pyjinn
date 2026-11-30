@@ -2615,6 +2615,26 @@ class PyjinnParserTest {
     assertName("y", items.get(1).getAsJsonObject().get("optional_vars"));
   }
 
+  @Test
+  void withStatementStarredTarget() throws Exception {
+    var parserOutput = parseTrees("with a() as (x, *y):\n  pass");
+    var ast = parserOutput.jsonAst();
+
+    var withNode = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("With", withNode.get("type").getAsString());
+
+    var items = withNode.get("items").getAsJsonArray();
+    assertEquals(1, items.size());
+    var tupleTarget = items.get(0).getAsJsonObject().get("optional_vars").getAsJsonObject();
+    assertEquals("Tuple", tupleTarget.get("type").getAsString());
+    var elts = tupleTarget.get("elts").getAsJsonArray();
+    assertEquals(2, elts.size());
+    assertName("x", elts.get(0));
+    var starred = elts.get(1).getAsJsonObject();
+    assertEquals("Starred", starred.get("type").getAsString());
+    assertName("y", starred.get("value"));
+  }
+
   private JsonElement getSingletonStatement(JsonElement astRoot) {
     var module = astRoot.getAsJsonObject();
     assertEquals("Module", module.get("type").getAsString());

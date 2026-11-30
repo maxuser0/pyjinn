@@ -88,8 +88,6 @@ class PythonJsonVisitor extends PythonParserBaseVisitor<JsonElement> {
     if (ctx.class_def() != null) {
       return visitClass_def(ctx.class_def());
     }
-
-    var TODO = new JsonObject();
     if (ctx.if_stmt() != null) {
       return visitIf_stmt(ctx.if_stmt());
     }
@@ -99,14 +97,13 @@ class PythonJsonVisitor extends PythonParserBaseVisitor<JsonElement> {
     if (ctx.while_stmt() != null) {
       return visitWhile_stmt(ctx.while_stmt());
     }
-
     if (ctx.try_stmt() != null) {
       return visitTry_stmt(ctx.try_stmt());
     }
     if (ctx.with_stmt() != null) {
       return visitWith_stmt(ctx.with_stmt());
     }
-    return TODO;
+    return new JsonObject();
   }
 
   @Override
@@ -726,6 +723,11 @@ class PythonJsonVisitor extends PythonParserBaseVisitor<JsonElement> {
 
   @Override
   public JsonElement visitStar_target(PythonParser.Star_targetContext ctx) {
+    if (ctx.star_target() != null) {
+      var node = createNode(ctx, "Starred");
+      node.add("value", visitStar_target(ctx.star_target()));
+      return node;
+    }
     return visitTarget_with_star_atom(ctx.target_with_star_atom());
   }
 
@@ -735,13 +737,8 @@ class PythonJsonVisitor extends PythonParserBaseVisitor<JsonElement> {
         handle_tprimary_and_slices(ctx.t_primary(), ctx.slices(), ctx.NAME());
     if (optionalResult.isPresent()) {
       return optionalResult.get();
-    } else if (ctx.star_atom() != null) {
-      return visitStar_atom(ctx.star_atom());
-    } else {
-      var node = createNode(ctx, "Name");
-      node.addProperty("id", ctx.NAME().getText());
-      return node;
     }
+    return visitStar_atom(ctx.star_atom());
   }
 
   private Optional<JsonElement> handle_tprimary_and_slices(

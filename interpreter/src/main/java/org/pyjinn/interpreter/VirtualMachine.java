@@ -51,17 +51,14 @@ public class VirtualMachine {
       }
       if (jump == null) {
         context.exception = null;
-        context.clearPendingControlFlow();
+        context.popUnwindsDownTo(0);
         while (context.dataStackSize() > 0) {
           context.popData();
         }
         context.ip = context.code.instructions().size();
         throw e;
       } else {
-        if (context.ip < context.code.instructions().size()
-            && context.code.instructions().get(context.ip) instanceof Instruction.WithExitNormal) {
-          context.clearPendingControlFlow();
-        }
+        context.popUnwindsDownTo(jump.cleanupDepth());
         while (context.dataStackSize() > jump.initialStackDepth()) {
           context.popData();
         }

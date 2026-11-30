@@ -2149,18 +2149,20 @@ public class Script {
             "type",
             /* ctor= */ (Environment env, Object... params) -> {
               Function.expectNumParams(params, 1, "type");
-              var value = params[0];
-              if (value instanceof JavaClass classId) {
-                return classId.type();
-              } else if (value instanceof PyjObject pyObject) {
-                return pyObject == PyjClass.TYPE ? PyjClass.TYPE : pyObject.__class__;
-              } else if (value == null) {
-                return PyjClass.NONE_TYPE;
-              } else {
-                var type = value.getClass();
-                return JavaClass.of(type);
-              }
+              return typeOf(params[0]);
             });
+
+    static Object typeOf(Object value) {
+      if (value instanceof JavaClass classId) {
+        return classId.type();
+      } else if (value instanceof PyjObject pyObject) {
+        return pyObject == PyjClass.TYPE ? PyjClass.TYPE : pyObject.__class__;
+      } else if (value == null) {
+        return PyjClass.NONE_TYPE;
+      } else {
+        return JavaClass.of(value.getClass());
+      }
+    }
 
     private static final PyjClass NONE_TYPE =
         new PyjClass(
@@ -2300,6 +2302,18 @@ public class Script {
 
   public record ForBlock(int lineno, Expression vars, Expression iter, Statement body)
       implements Statement {
+    public ForBlock {
+      validateTarget(vars);
+    }
+
+    public static void validateTarget(Expression vars) {
+      if (!(vars instanceof Identifier
+          || (vars instanceof TupleLiteral tuple
+              && tuple.elements().stream().allMatch(Identifier.class::isInstance)))) {
+        throw new IllegalArgumentException("Unexpected loop variable type: " + vars);
+      }
+    }
+
     @Override
     public String toString() {
       return "for %s in %s:\n%s"
@@ -2385,6 +2399,10 @@ public class Script {
   }
 
   public record WithItem(Expression contextExpr, Optional<Expression> optionalVars) {
+    public WithItem {
+      optionalVars.ifPresent(Assignment::validateTarget);
+    }
+
     @Override
     public String toString() {
       return optionalVars
@@ -2443,6 +2461,10 @@ public class Script {
 
   public record Assignment(int lineno, Expression lhs, Expression rhs) implements Statement {
     public Assignment {
+      validateTarget(lhs);
+    }
+
+    public static void validateTarget(Expression lhs) {
       // TODO(maxuser): Support destructuring assignment more than one level of identifiers deep.
       if (!(lhs instanceof Identifier
           || lhs instanceof FieldAccess
@@ -3897,6 +3919,9 @@ public class Script {
   public record ListComprehension(
       Expression transform, Expression target, Expression iter, List<Expression> ifs)
       implements Expression {
+    public ListComprehension {
+      ForBlock.validateTarget(target);
+    }
     @Override
     public String toString() {
       var out = new StringBuilder("[");
@@ -4560,7 +4585,7 @@ public class Script {
             });
 
     public static PyjTuple of(Object... items) {
-      return new PyjTuple(items);
+      return new PyjTuple(items == null ? new Object[] {null} : items.clone());
     }
 
     public PyjTuple(Object[] array) {
@@ -6661,14 +6686,25 @@ public class Script {
     }
   }
 
+  sealed interface PendingUnwind {
+    record None() implements PendingUnwind {
+      static final None INSTANCE = new None();
+    }
+
+    record Return(Object value) implements PendingUnwind {}
+
+    record Jump(int target) implements PendingUnwind {}
+
+    record Rethrow(RuntimeException exception) implements PendingUnwind {}
+  }
+
   public static class Context {
     protected static final Object NOT_ASSIGNED = new Object();
     private Context
         callingContext; // for returning to caller in compiled mode (non-final for generators)
     private final Context enclosingContext; // for resolving variables
     final ClassMethodName classMethodName;
-    private Object returnValue = NOT_ASSIGNED; // NOT_ASSIGNED when no return value yet.
-    private int pendingJumpTarget = -1; // -1 when no pending break/continue jump.
+    private final Deque<PendingUnwind> unwindStack = new ArrayDeque<>();
     private Object ctorResult; // Non-null if this is a ctor.
     private boolean isGenerator = false;
 
@@ -6926,38 +6962,18 @@ public class Script {
       variables.set(index, NOT_ASSIGNED);
     }
 
-    public void returnWithValue(Object returnValue) {
-      if (this == globals) {
-        throw new IllegalStateException("'return' outside function");
+    void pushUnwind(PendingUnwind unwind) {
+      unwindStack.push(unwind);
+    }
+
+    PendingUnwind popUnwind() {
+      return unwindStack.pop();
+    }
+
+    void popUnwindsDownTo(int targetDepth) {
+      while (unwindStack.size() > targetDepth) {
+        unwindStack.pop();
       }
-      this.returnValue = returnValue;
-    }
-
-    public boolean hasReturnValue() {
-      return returnValue != NOT_ASSIGNED;
-    }
-
-    public Object returnValue() {
-      return hasReturnValue() ? returnValue : null;
-    }
-
-    public void setPendingJumpTarget(int target) {
-      this.pendingJumpTarget = target;
-    }
-
-    public boolean hasPendingJumpTarget() {
-      return pendingJumpTarget != -1;
-    }
-
-    public int takePendingJumpTarget() {
-      int target = pendingJumpTarget;
-      pendingJumpTarget = -1;
-      return target;
-    }
-
-    public void clearPendingControlFlow() {
-      returnValue = NOT_ASSIGNED;
-      pendingJumpTarget = -1;
     }
   }
 }

@@ -193,28 +193,12 @@ sealed interface Instruction {
         }
       }
 
-      // Specialize handling of BoundFunction so instructions can be interrupted.
-      if (effectiveCaller instanceof BoundFunction function) {
-        return executeCompiledFunction(filename, lineno, context, function, paramValues.toArray());
-      }
-
       if (effectiveCaller instanceof Script.PyjClass pyjClass) {
         effectiveCaller = pyjClass.ctor;
       }
 
-      if (effectiveCaller instanceof IncrementalFunction function) {
-        return function.enter(context, paramValues.toArray());
-      }
-
       if (effectiveCaller instanceof Function function) {
-        try {
-          context.enterFunction(filename, lineno);
-          context.pushData(function.call(context.env(), paramValues.toArray()));
-          ++context.ip;
-          return context;
-        } finally {
-          context.leaveFunction();
-        }
+        return invokeFunction(filename, lineno, context, function, paramValues.toArray());
       }
 
       throw new IllegalArgumentException(
@@ -223,13 +207,37 @@ sealed interface Instruction {
     }
 
     static BoundFunction getMethod(Object object, String methodName) {
-      if (object instanceof PyjObject pyjObject && pyjObject.__class__ != null) {
-        var meth = pyjObject.__class__.instanceMethods.get(methodName);
-        if (meth != null && meth instanceof BoundFunction function) {
-          return function;
-        }
+      if (getSpecialMethod(object, methodName) instanceof BoundFunction function) {
+        return function;
       }
       return null;
+    }
+
+    static Function getSpecialMethod(Object object, String methodName) {
+      if (object instanceof PyjObject pyjObject && pyjObject.__class__ != null) {
+        return pyjObject.__class__.instanceMethods.get(methodName);
+      }
+      return null;
+    }
+
+    static Context invokeFunction(
+        String filename, int lineno, Context context, Function function, Object[] args) {
+      // Specialize handling of BoundFunction and IncrementalFunction so instructions can be
+      // interrupted.
+      if (function instanceof BoundFunction boundFunction) {
+        return executeCompiledFunction(filename, lineno, context, boundFunction, args);
+      }
+      if (function instanceof IncrementalFunction incrementalFunction) {
+        return incrementalFunction.enter(context, args);
+      }
+      try {
+        context.enterFunction(filename, lineno);
+        context.pushData(function.call(context.env(), args));
+        ++context.ip;
+        return context;
+      } finally {
+        context.leaveFunction();
+      }
     }
 
     private static List<Object> resolveParams(Object[] params) {
@@ -323,9 +331,23 @@ sealed interface Instruction {
     }
   }
 
-  record FunctionReturn() implements Instruction {
+  record FunctionReturn(int forLoopsToPop, int unwindsToPop) implements Instruction {
+    FunctionReturn() {
+      this(0, 0);
+    }
+
     @Override
     public Context execute(Context context) {
+      if (forLoopsToPop > 0 || unwindsToPop > 0) {
+        var returnValue = context.popData();
+        for (int i = 0; i < forLoopsToPop; ++i) {
+          context.popData();
+        }
+        for (int i = 0; i < unwindsToPop; ++i) {
+          context.popUnwind();
+        }
+        context.pushData(returnValue);
+      }
       return returnToCallingContext(context);
     }
 
@@ -379,18 +401,25 @@ sealed interface Instruction {
     }
   }
 
-  /** Instruction for setting a provisional return value in try block followed by finally clause. */
-  record ProvisionalReturn() implements Instruction {
+  /** Pops return value and inner loop/cleanup state, pushing a pending return unwind. */
+  record StartUnwindReturn(int forLoopsToPop, int unwindsToPop) implements Instruction {
     @Override
     public Context execute(Context context) {
-      context.returnWithValue(context.popData());
+      var returnValue = context.popData();
+      for (int i = 0; i < forLoopsToPop; ++i) {
+        context.popData();
+      }
+      for (int i = 0; i < unwindsToPop; ++i) {
+        context.popUnwind();
+      }
+      context.pushUnwind(new PendingUnwind.Return(returnValue));
       ++context.ip;
       return context;
     }
 
     @Override
     public int stackOffset() {
-      return 1;
+      return -1 - forLoopsToPop;
     }
   }
 
@@ -1312,61 +1341,122 @@ sealed interface Instruction {
     }
   }
 
-  /** Rethrows the active exception or completes a pending return/break/continue, if present. */
-  record ExitFinallyBlock(
-      int outerCleanupTarget, boolean chainPendingJumpToOuter, int forLoopsToPopOnReturn)
-      implements Instruction {
-    record Placeholder(boolean chainPendingJumpToOuter, int forLoopsToPopOnReturn)
-        implements JumpPlaceholder {
-      @Override
-      public Instruction createJumpTo(int jumpTarget) {
-        return new ExitFinallyBlock(jumpTarget, chainPendingJumpToOuter, forLoopsToPopOnReturn);
-      }
-    }
-
+  record EnterCleanupNormal() implements Instruction {
     @Override
     public Context execute(Context context) {
-      if (context.exception != null) {
-        throw context.exception;
-      } else if (context.hasReturnValue()) {
-        for (int i = 0; i < forLoopsToPopOnReturn; ++i) {
-          context.popData();
-        }
-        if (outerCleanupTarget != -1) {
-          context.ip = outerCleanupTarget;
-          return context;
-        } else {
-          context.pushData(context.returnValue());
-          return FunctionReturn.returnToCallingContext(context);
-        }
-      } else if (context.hasPendingJumpTarget()) {
-        if (chainPendingJumpToOuter && outerCleanupTarget != -1) {
-          context.ip = outerCleanupTarget;
-          return context;
-        } else {
-          context.ip = context.takePendingJumpTarget();
-          return context;
-        }
-      } else {
-        ++context.ip;
-        return context;
-      }
+      context.pushUnwind(PendingUnwind.None.INSTANCE);
+      ++context.ip;
+      return context;
     }
   }
 
-  record SetPendingJump(int jumpTarget) implements Instruction {
+  record EnterFinallyException() implements Instruction {
+    @Override
+    public Context execute(Context context) {
+      if (context.exception == null) {
+        throw new IllegalStateException(
+            "Trying to enter 'finally' on exception with no active exception in this context");
+      }
+      var activeException = context.exception;
+      context.exception = null;
+      context.pushUnwind(new PendingUnwind.Rethrow(activeException));
+      ++context.ip;
+      return context;
+    }
+  }
+
+  record PopUnwinds(int count) implements Instruction {
+    @Override
+    public Context execute(Context context) {
+      for (int i = 0; i < count; ++i) {
+        context.popUnwind();
+      }
+      ++context.ip;
+      return context;
+    }
+  }
+
+  record StartUnwindJump(int jumpTarget) implements Instruction {
     record Placeholder() implements JumpPlaceholder {
       @Override
       public Instruction createJumpTo(int jumpTarget) {
-        return new SetPendingJump(jumpTarget);
+        return new StartUnwindJump(jumpTarget);
       }
     }
 
     @Override
     public Context execute(Context context) {
-      context.setPendingJumpTarget(jumpTarget);
+      context.pushUnwind(new PendingUnwind.Jump(jumpTarget));
       ++context.ip;
       return context;
+    }
+  }
+
+  /** Completes or chains a pending exception/return/break/continue after a cleanup block. */
+  record ExitCleanupBlock(
+      int outerCleanupTarget,
+      boolean chainJumpToOuter,
+      int forLoopsToPopOnReturn,
+      int unwindsToPopOnReturn,
+      int unwindsToPopOnJump)
+      implements Instruction {
+    record Placeholder(
+        boolean chainJumpToOuter,
+        int forLoopsToPopOnReturn,
+        int unwindsToPopOnReturn,
+        int unwindsToPopOnJump)
+        implements JumpPlaceholder {
+      @Override
+      public Instruction createJumpTo(int jumpTarget) {
+        return new ExitCleanupBlock(
+            jumpTarget,
+            chainJumpToOuter,
+            forLoopsToPopOnReturn,
+            unwindsToPopOnReturn,
+            unwindsToPopOnJump);
+      }
+    }
+
+    @Override
+    public Context execute(Context context) {
+      return switch (context.popUnwind()) {
+        case PendingUnwind.None ignored -> {
+          ++context.ip;
+          yield context;
+        }
+        case PendingUnwind.Rethrow(var exception) -> {
+          throw exception;
+        }
+        case PendingUnwind.Return(var value) -> {
+          for (int i = 0; i < forLoopsToPopOnReturn; ++i) {
+            context.popData();
+          }
+          for (int i = 0; i < unwindsToPopOnReturn; ++i) {
+            context.popUnwind();
+          }
+          if (outerCleanupTarget != -1) {
+            context.pushUnwind(new PendingUnwind.Return(value));
+            context.ip = outerCleanupTarget;
+            yield context;
+          } else {
+            context.pushData(value);
+            yield FunctionReturn.returnToCallingContext(context);
+          }
+        }
+        case PendingUnwind.Jump(int target) -> {
+          for (int i = 0; i < unwindsToPopOnJump; ++i) {
+            context.popUnwind();
+          }
+          if (chainJumpToOuter && outerCleanupTarget != -1) {
+            context.pushUnwind(new PendingUnwind.Jump(target));
+            context.ip = outerCleanupTarget;
+            yield context;
+          } else {
+            context.ip = target;
+            yield context;
+          }
+        }
+      };
     }
   }
 
@@ -1374,44 +1464,20 @@ sealed interface Instruction {
     @Override
     public Context execute(Context context) {
       var manager = context.peekData();
-      var enterMethod = getSpecialMethod(manager, "__enter__");
-      var exitMethod = getSpecialMethod(manager, "__exit__");
+      var enterMethod = FunctionCall.getSpecialMethod(manager, "__enter__");
+      var exitMethod = FunctionCall.getSpecialMethod(manager, "__exit__");
       if (enterMethod == null || exitMethod == null) {
         throw new IllegalArgumentException(
             "'%s' object does not support the context manager protocol"
                 .formatted(Script.getSimpleTypeName(manager)));
       }
-      return invokeSpecialMethod(filename, lineno, context, enterMethod, new Object[] {manager});
+      return FunctionCall.invokeFunction(
+          filename, lineno, context, enterMethod, new Object[] {manager});
     }
 
     @Override
     public int stackOffset() {
       return 1;
-    }
-
-    static Function getSpecialMethod(Object object, String methodName) {
-      if (object instanceof PyjObject pyjObject && pyjObject.__class__ != null) {
-        return pyjObject.__class__.instanceMethods.get(methodName);
-      }
-      return null;
-    }
-
-    static Context invokeSpecialMethod(
-        String filename, int lineno, Context context, Function method, Object[] args) {
-      if (method instanceof BoundFunction boundFunction) {
-        return FunctionCall.executeCompiledFunction(filename, lineno, context, boundFunction, args);
-      }
-      if (method instanceof IncrementalFunction incrementalFunction) {
-        return incrementalFunction.enter(context, args);
-      }
-      try {
-        context.enterFunction(filename, lineno);
-        context.pushData(method.call(context.env(), args));
-        ++context.ip;
-        return context;
-      } finally {
-        context.leaveFunction();
-      }
     }
   }
 
@@ -1419,19 +1485,14 @@ sealed interface Instruction {
     @Override
     public Context execute(Context context) {
       var manager = context.popData();
-      var exitMethod = WithEnter.getSpecialMethod(manager, "__exit__");
+      var exitMethod = FunctionCall.getSpecialMethod(manager, "__exit__");
       if (exitMethod == null) {
         throw new IllegalArgumentException(
             "'%s' object does not support the context manager protocol"
                 .formatted(Script.getSimpleTypeName(manager)));
       }
-      return WithEnter.invokeSpecialMethod(
+      return FunctionCall.invokeFunction(
           filename, lineno, context, exitMethod, new Object[] {manager, null, null, null});
-    }
-
-    @Override
-    public int stackOffset() {
-      return 0;
     }
   }
 
@@ -1447,7 +1508,7 @@ sealed interface Instruction {
       context.exception = null;
       context.pushData(activeException);
 
-      var exitMethod = WithEnter.getSpecialMethod(manager, "__exit__");
+      var exitMethod = FunctionCall.getSpecialMethod(manager, "__exit__");
       if (exitMethod == null) {
         throw new IllegalArgumentException(
             "'%s' object does not support the context manager protocol"
@@ -1455,22 +1516,10 @@ sealed interface Instruction {
       }
 
       var unwrapped = PyjException.unwrap(activeException);
-      final Object excType;
-      if (unwrapped instanceof PyjObject pyjObject) {
-        excType = pyjObject.__class__;
-      } else if (unwrapped == null) {
-        excType = null;
-      } else {
-        excType = JavaClass.of(unwrapped.getClass());
-      }
+      var excType = PyjClass.typeOf(unwrapped);
 
-      return WithEnter.invokeSpecialMethod(
+      return FunctionCall.invokeFunction(
           filename, lineno, context, exitMethod, new Object[] {manager, excType, unwrapped, null});
-    }
-
-    @Override
-    public int stackOffset() {
-      return 0;
     }
   }
 
@@ -1485,11 +1534,6 @@ sealed interface Instruction {
       } else {
         throw stashedException;
       }
-    }
-
-    @Override
-    public int stackOffset() {
-      return 0;
     }
   }
 
