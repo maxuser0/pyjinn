@@ -289,14 +289,11 @@ class PythonJsonVisitor extends PythonParserBaseVisitor<JsonElement> {
     node.add("target", singletonOrTuple(visitStar_targets(ctx.star_targets())));
     node.add("iter", singletonOrTuple(visitStar_expressions(ctx.star_expressions())));
     node.add("body", visitBlock(ctx.block()));
-
-    // TODO(maxuser): Support for/else_block.
     if (ctx.else_block() != null) {
-      throw new UnsupportedOperationException(
-          "for/else not supported: " + ctx.else_block().getText());
+      node.add("orelse", visitBlock(ctx.else_block().block()));
+    } else {
+      node.add("orelse", new JsonArray());
     }
-    node.add("orelse", new JsonArray());
-
     return node;
   }
 
@@ -305,14 +302,11 @@ class PythonJsonVisitor extends PythonParserBaseVisitor<JsonElement> {
     var node = createNode(ctx, "While");
     node.add("test", visitNamed_expression(ctx.named_expression()));
     node.add("body", visitBlock(ctx.block()));
-
-    // TODO(maxuser): Support while/else_block.
     if (ctx.else_block() != null) {
-      throw new UnsupportedOperationException(
-          "while/else not supported: " + ctx.else_block().getText());
+      node.add("orelse", visitBlock(ctx.else_block().block()));
+    } else {
+      node.add("orelse", new JsonArray());
     }
-    node.add("orelse", new JsonArray());
-
     return node;
   }
 

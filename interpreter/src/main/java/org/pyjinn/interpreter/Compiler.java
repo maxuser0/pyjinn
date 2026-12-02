@@ -103,6 +103,10 @@ class Compiler {
       deferredBreaks.createDeferredJump(lineno, breakPlaceholder);
     }
 
+    public boolean hasBreaks() {
+      return !deferredBreaks.isEmpty();
+    }
+
     public void close() {
       deferredBreaks.finalizeJumps();
     }
@@ -320,23 +324,30 @@ class Compiler {
   private void compileWhileBlock(WhileBlock whileBlock, Code code) {
     // while CONDITION:
     //   BODY
+    // else:
+    //   ELSE_BODY
     //
     // compiles to instructions:
     //   [0] eval CONDITION
-    //   [1] PopJumpIfFalse 4  # breakLoopSource = 1, breakLoopTarget = 4
+    //   [1] PopJumpIfFalse 4  # normalExit -> 4
     //   [2] execute BODY
-    //   [3] Jump 0  # continueLoopSource = 3, continueLoopTarget = 0
-    //   [4] ...
+    //   [3] Jump 0  # continueTarget = 0
+    //   [4] execute ELSE_BODY (if present)
+    //   [5] ...
     //
     // `continue` in BODY -> Jump 0
-    // `break` in BODY -> Jump 4
+    // `break` in BODY -> Jump 5
 
     loops.push(new LoopState(LoopType.WHILE, currentUnwindDepth, code));
     compileExpression(whileBlock.condition(), code);
-    addBreak(new Instruction.PopJumpIfFalse.Placeholder());
+    var normalExit = new DeferredJumpList(code);
+    normalExit.createDeferredJump(lineno, new Instruction.PopJumpIfFalse.Placeholder());
     compileStatement(whileBlock.body(), code);
     code.addInstruction(lineno, new Instruction.Jump(continueTarget()));
-    loops.pop().close();
+    var loopState = loops.pop();
+    normalExit.finalizeJumps();
+    whileBlock.elseBody().ifPresent(elseBody -> compileStatement(elseBody, code));
+    loopState.close();
   }
 
   private void compileForBlock(ForBlock forBlock, Code code) {
@@ -355,8 +366,10 @@ class Compiler {
 
     // for VAR, ... in ITER:
     //   BODY
+    // else:
+    //   ELSE_BODY
     //
-    // compiles to instructions:
+    // compiles to instructions (without else):
     //   [0] eval ITER (Iterable<?> | Generator)
     //   [1] ITER is Generator ? ITER : ITER.iterator() (leave on data stack: $iterator)
     //   [2] push $next = $iterator.hasNext() ? $iterator.next() : StopIteration
@@ -366,21 +379,52 @@ class Compiler {
     //   [6] Jump 2
     //   [7] pop $iterator
     //
+    // compiles to instructions (with else):
+    //   [0] eval ITER (Iterable<?> | Generator)
+    //   [1] ITER is Generator ? ITER : ITER.iterator() (leave on data stack: $iterator)
+    //   [2] push $next = $iterator.hasNext() ? $iterator.next() : StopIteration
+    //   [3] IfStopIterationThenPopAndJump 7
+    //   [4] assign VAR, ... (rhs = $next)
+    //   [5] execute BODY
+    //   [6] Jump 2
+    //   [7] pop $iterator
+    //   [8] execute ELSE_BODY
+    //   [9] Jump 11          (omitted if BODY has no `break`)
+    //   [10] pop $iterator   (break target; omitted if BODY has no `break`)
+    //   [11] ...
+    //
     // `continue` in BODY -> Jump 2
-    // `break` in BODY -> Jump 7
+    // `break` in BODY -> Jump 7 (without else) or Jump 10 (with else)
 
     compileExpression(forBlock.iter(), code); // [0]
     code.addInstruction(lineno, new Instruction.IterableIterator()); // [1]
     loops.push(new LoopState(LoopType.FOR, currentUnwindDepth, code));
     ++statementStackDepth;
     code.addInstruction(lineno, new Instruction.IteratorNext()); // [2]
-    addBreak(new Instruction.IfStopIterationThenPopAndJump.Placeholder()); // [3]
+    var normalExit = new DeferredJumpList(code);
+    normalExit.createDeferredJump(
+        lineno, new Instruction.IfStopIterationThenPopAndJump.Placeholder()); // [3]
     code.addInstruction(lineno, iterVarAssignment); // [4]
     compileStatement(forBlock.body(), code); // [5]
     code.addInstruction(lineno, new Instruction.Jump(continueTarget())); // [6]
     --statementStackDepth;
-    loops.pop().close();
-    code.addInstruction(lineno, new Instruction.PopData()); // [7]
+    var loopState = loops.pop();
+    if (forBlock.elseBody().isPresent()) {
+      normalExit.finalizeJumps();
+      code.addInstruction(lineno, new Instruction.PopData()); // [7]
+      compileStatement(forBlock.elseBody().get(), code); // [8]
+      if (loopState.hasBreaks()) {
+        var jumpOverBreakPop = new DeferredJumpList(code);
+        jumpOverBreakPop.createDeferredJump(lineno, new Instruction.Jump.Placeholder()); // [9]
+        loopState.close();
+        code.addInstruction(lineno, new Instruction.PopData()); // [10]
+        jumpOverBreakPop.finalizeJumps();
+      }
+    } else {
+      normalExit.finalizeJumps();
+      loopState.close();
+      code.addInstruction(lineno, new Instruction.PopData()); // [7]
+    }
   }
 
   private int countForLoopsBetween(int lowerDepthExclusive, int upperDepthInclusive) {

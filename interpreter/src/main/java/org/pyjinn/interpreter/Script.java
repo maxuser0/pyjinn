@@ -835,21 +835,31 @@ public class Script {
 
           case "For":
             {
+              var elseElement = getAttr(element, "orelse").getAsJsonArray();
               var forBlock =
                   new ForBlock(
                       getLineno(element),
                       parseExpression(getAttr(element, "target")),
                       parseExpression(getAttr(element, "iter")),
-                      parseStatementBlock(getBody(element)));
+                      parseStatementBlock(getBody(element)),
+                      elseElement.isEmpty()
+                          ? Optional.empty()
+                          : Optional.of(parseStatementBlock(elseElement)));
               defineVariables(forBlock.vars());
               return forBlock;
             }
 
           case "While":
-            return new WhileBlock(
-                getLineno(element),
-                parseExpression(getAttr(element, "test")),
-                parseStatementBlock(getBody(element)));
+            {
+              var elseElement = getAttr(element, "orelse").getAsJsonArray();
+              return new WhileBlock(
+                  getLineno(element),
+                  parseExpression(getAttr(element, "test")),
+                  parseStatementBlock(getBody(element)),
+                  elseElement.isEmpty()
+                      ? Optional.empty()
+                      : Optional.of(parseStatementBlock(elseElement)));
+            }
 
           case "Pass":
             return new Pass();
@@ -2300,7 +2310,8 @@ public class Script {
     }
   }
 
-  public record ForBlock(int lineno, Expression vars, Expression iter, Statement body)
+  public record ForBlock(
+      int lineno, Expression vars, Expression iter, Statement body, Optional<Statement> elseBody)
       implements Statement {
     public ForBlock {
       validateTarget(vars);
@@ -2316,12 +2327,23 @@ public class Script {
 
     @Override
     public String toString() {
-      return "for %s in %s:\n%s"
-          .formatted(vars, iter, body.toString().replaceAll("^", "  ").replaceAll("\n", "\n  "));
+      var out =
+          new StringBuilder(
+              "for %s in %s:\n%s"
+                  .formatted(
+                      vars, iter, body.toString().replaceAll("^", "  ").replaceAll("\n", "\n  ")));
+      elseBody.ifPresent(
+          e -> {
+            out.append("\nelse:\n  ");
+            out.append(e.toString().replaceAll("\n", "\n  "));
+          });
+      return out.toString();
     }
   }
 
-  public record WhileBlock(int lineno, Expression condition, Statement body) implements Statement {}
+  public record WhileBlock(
+      int lineno, Expression condition, Statement body, Optional<Statement> elseBody)
+      implements Statement {}
 
   public record Pass() implements Statement {}
 

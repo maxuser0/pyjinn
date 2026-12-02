@@ -2770,6 +2770,718 @@ public class ScriptTest {
         getVariable("events"));
   }
 
+  @Test
+  void forElseBasicAndControlFlow() throws Exception {
+    execute(
+        """
+        # Normal completion without any break statement in body
+        no_break_else = False
+        for i in range(3):
+          pass
+        else:
+          no_break_else = True
+
+        # Normal completion with untaken break
+        untaken_break_else = False
+        for i in range(3):
+          if i == 10:
+            break
+        else:
+          untaken_break_else = True
+
+        # Break skips else
+        broken_else = False
+        for i in range(3):
+          if i == 1:
+            break
+        else:
+          broken_else = True
+
+        # Continue still runs else on completion
+        cont_sum = 0
+        cont_else = False
+        for i in range(4):
+          if i % 2 == 0:
+            continue
+          cont_sum += i
+        else:
+          cont_else = True
+
+        # Empty iterable runs else immediately
+        empty_else = False
+        for i in []:
+          empty_else = "body"
+        else:
+          empty_else = True
+
+        # Generator iterable
+        def gen():
+          yield 10
+          yield 20
+
+        gen_else = False
+        gen_sum = 0
+        for v in gen():
+          gen_sum += v
+        else:
+          gen_else = True
+
+        gen_break_else = False
+        for v in gen():
+          break
+        else:
+          gen_break_else = True
+
+        # Exception in body skips else
+        exc_else = False
+        caught = False
+        try:
+          for i in range(3):
+            if i == 1:
+              raise Exception("boom")
+          else:
+            exc_else = True
+        except Exception:
+          caught = True
+        """);
+    assertEquals(true, getVariable("no_break_else"));
+    assertEquals(true, getVariable("untaken_break_else"));
+    assertEquals(false, getVariable("broken_else"));
+    assertEquals(4, getVariable("cont_sum"));
+    assertEquals(true, getVariable("cont_else"));
+    assertEquals(true, getVariable("empty_else"));
+    assertEquals(30, getVariable("gen_sum"));
+    assertEquals(true, getVariable("gen_else"));
+    assertEquals(false, getVariable("gen_break_else"));
+    assertEquals(false, getVariable("exc_else"));
+    assertEquals(true, getVariable("caught"));
+  }
+
+  @Test
+  void whileElseBasicAndControlFlow() throws Exception {
+    execute(
+        """
+        # Normal completion without any break statement in body
+        n = 0
+        normal_else = False
+        while n < 3:
+          n += 1
+        else:
+          normal_else = True
+
+        # Normal completion with untaken break
+        n = 0
+        untaken_break_else = False
+        while n < 3:
+          if n == 10:
+            break
+          n += 1
+        else:
+          untaken_break_else = True
+
+        # Break skips else
+        n = 0
+        broken_else = False
+        while n < 5:
+          if n == 2:
+            break
+          n += 1
+        else:
+          broken_else = True
+
+        # Continue still runs else
+        n = 0
+        odd_sum = 0
+        cont_else = False
+        while n < 4:
+          n += 1
+          if n % 2 == 0:
+            continue
+          odd_sum += n
+        else:
+          cont_else = True
+
+        # Initially false condition runs else immediately
+        false_else = False
+        while False:
+          false_else = "body"
+        else:
+          false_else = True
+
+        # Non-boolean truthiness / mutating condition
+        items = [1, 2, 3]
+        popped = []
+        empty_truthy_else = False
+        while items:
+          popped.append(items.pop())
+        else:
+          empty_truthy_else = len(items) == 0
+
+        # Exception in body skips else
+        exc_else = False
+        caught = False
+        try:
+          k = 0
+          while k < 3:
+            if k == 1:
+              raise Exception("boom")
+            k += 1
+          else:
+            exc_else = True
+        except Exception:
+          caught = True
+        """);
+    assertEquals(true, getVariable("normal_else"));
+    assertEquals(true, getVariable("untaken_break_else"));
+    assertEquals(false, getVariable("broken_else"));
+    assertEquals(4, getVariable("odd_sum"));
+    assertEquals(true, getVariable("cont_else"));
+    assertEquals(true, getVariable("false_else"));
+    assertEquals(new Script.PyjList(List.of(3, 2, 1)), getVariable("popped"));
+    assertEquals(true, getVariable("empty_truthy_else"));
+    assertEquals(false, getVariable("exc_else"));
+    assertEquals(true, getVariable("caught"));
+  }
+
+  @Test
+  void loopElseNestedFunctionsCleanupAndGenerators() throws Exception {
+    execute(
+        """
+        # Nested loops: break/continue in inner else targets outer loop
+        nested_events = []
+        for i in range(4):
+          for j in range(2):
+            if i == 1 and j == 0:
+              break
+          else:
+            nested_events.append("inner_else:" + str(i))
+            if i == 0:
+              continue
+            if i == 2:
+              break
+          nested_events.append("after_inner:" + str(i))
+        else:
+          nested_events.append("outer_else")
+
+        # Nested while/else: continue/break in inner else targets outer while
+        while_nested_events = []
+        a = 0
+        while a < 4:
+          a += 1
+          b = 0
+          while b < 2:
+            b += 1
+            if a == 2:
+              break
+          else:
+            while_nested_events.append("inner_else:" + str(a))
+            if a == 1:
+              continue
+            if a == 3:
+              break
+          while_nested_events.append("after_inner:" + str(a))
+        else:
+          while_nested_events.append("outer_else")
+
+        # Nested loops where inner break skips inner else while outer else still runs
+        for_outer_else_events = []
+        for i in range(2):
+          for j in range(2):
+            if i == 0 and j == 0:
+              break
+          else:
+            for_outer_else_events.append("inner_else:" + str(i))
+        else:
+          for_outer_else_events.append("outer_else")
+
+        while_outer_else_events = []
+        a = 0
+        while a < 2:
+          a += 1
+          b = 0
+          while b < 2:
+            b += 1
+            if a == 1:
+              break
+          else:
+            while_outer_else_events.append("inner_else:" + str(a))
+        else:
+          while_outer_else_events.append("outer_else")
+
+        # Return from body skips else (verified via side effect); return from else uses local var
+        return_else_log = []
+        def find_or_default(items, target):
+          for x in items:
+            if x == target:
+              return x * 10
+          else:
+            return_else_log.append("for_else")
+            fallback = -1
+            return fallback
+
+        def while_return(limit):
+          i = 0
+          while i < limit:
+            if i == 5:
+              return "found"
+            i += 1
+          else:
+            return_else_log.append("while_else")
+            msg = "not_found:" + str(i)
+            return msg
+
+        r_found = find_or_default([1, 2, 3], 2)
+        r_missing = find_or_default([1, 2, 3], 9)
+        w_found = while_return(10)
+        w_missing = while_return(3)
+
+        # try/finally and with inside for/else and while/else
+        class CM:
+          def __init__(self, name, log):
+            self.name = name
+            self.log = log
+          def __enter__(self):
+            return self
+          def __exit__(self, t, v, tb):
+            self.log.append("exit:" + self.name)
+            return False
+
+        cleanup_log = []
+        for i in range(3):
+          try:
+            with CM("f" + str(i), cleanup_log):
+              if i == 1:
+                break
+          finally:
+            cleanup_log.append("fin:" + str(i))
+        else:
+          cleanup_log.append("for_else")
+
+        for i in range(2):
+          try:
+            with CM("c" + str(i), cleanup_log):
+              continue
+          finally:
+            cleanup_log.append("cfin:" + str(i))
+        else:
+          cleanup_log.append("cont_for_else")
+
+        w = 0
+        while w < 3:
+          try:
+            with CM("wb" + str(w), cleanup_log):
+              if w == 1:
+                break
+          finally:
+            cleanup_log.append("wbfin:" + str(w))
+          w += 1
+        else:
+          cleanup_log.append("while_break_else")
+
+        w = 0
+        while w < 2:
+          cur = w
+          w += 1
+          try:
+            with CM("wc" + str(cur), cleanup_log):
+              continue
+          finally:
+            cleanup_log.append("wcfin:" + str(cur))
+        else:
+          cleanup_log.append("cont_while_else")
+
+        # Return from else inside a with block (iterator already popped for for/else)
+        def return_from_else_in_with():
+          with CM("outer_w", cleanup_log):
+            for i in range(2):
+              pass
+            else:
+              return "ok:" + str(i)
+
+        def return_from_while_else_in_with():
+          with CM("outer_w_while", cleanup_log):
+            k = 0
+            while k < 2:
+              k += 1
+            else:
+              return "wok:" + str(k)
+
+        ret_in_with = return_from_else_in_with()
+        ret_while_in_with = return_from_while_else_in_with()
+
+        # Generator with for/else and while/else
+        def loop_else_gen():
+          for x in [1, 2]:
+            yield x
+          else:
+            yield "for_done"
+          k = 0
+          while k < 2:
+            yield k + 10
+            k += 1
+          else:
+            yield "while_done"
+
+        gen_out = list(loop_else_gen())
+        """);
+    assertEquals(
+        new Script.PyjList(List.of("inner_else:0", "after_inner:1", "inner_else:2")),
+        getVariable("nested_events"));
+    assertEquals(
+        new Script.PyjList(List.of("inner_else:1", "after_inner:2", "inner_else:3")),
+        getVariable("while_nested_events"));
+    assertEquals(
+        new Script.PyjList(List.of("inner_else:1", "outer_else")),
+        getVariable("for_outer_else_events"));
+    assertEquals(
+        new Script.PyjList(List.of("inner_else:2", "outer_else")),
+        getVariable("while_outer_else_events"));
+    assertEquals(20, getVariable("r_found"));
+    assertEquals(-1, getVariable("r_missing"));
+    assertEquals("found", getVariable("w_found"));
+    assertEquals("not_found:3", getVariable("w_missing"));
+    assertEquals(
+        new Script.PyjList(List.of("for_else", "while_else")), getVariable("return_else_log"));
+    assertEquals("ok:1", getVariable("ret_in_with"));
+    assertEquals("wok:2", getVariable("ret_while_in_with"));
+    assertEquals(
+        new Script.PyjList(
+            List.of(
+                "exit:f0",
+                "fin:0",
+                "exit:f1",
+                "fin:1",
+                "exit:c0",
+                "cfin:0",
+                "exit:c1",
+                "cfin:1",
+                "cont_for_else",
+                "exit:wb0",
+                "wbfin:0",
+                "exit:wb1",
+                "wbfin:1",
+                "exit:wc0",
+                "wcfin:0",
+                "exit:wc1",
+                "wcfin:1",
+                "cont_while_else",
+                "exit:outer_w",
+                "exit:outer_w_while")),
+        getVariable("cleanup_log"));
+    assertEquals(
+        new Script.PyjList(List.of(1, 2, "for_done", 10, 11, "while_done")),
+        getVariable("gen_out"));
+  }
+
+  @Test
+  void loopElseExceptionsAndFinallyOverrides() throws Exception {
+    execute(
+        """
+        class CM:
+          def __init__(self, name, log):
+            self.name = name
+            self.log = log
+          def __enter__(self):
+            return self
+          def __exit__(self, t, v, tb):
+            self.log.append("exit:" + self.name)
+            return False
+
+        class SuppressCM:
+          def __init__(self, name, log):
+            self.name = name
+            self.log = log
+          def __enter__(self):
+            return self
+          def __exit__(self, t, v, tb):
+            self.log.append("sup:" + self.name)
+            return True
+
+        exc_log = []
+
+        # Exception raised inside else (for without break, for with untaken break, and while)
+        try:
+          with CM("for_else_exc", exc_log):
+            for i in range(2):
+              pass
+            else:
+              raise Exception("from_for_else")
+        except Exception:
+          exc_log.append("caught_for_else")
+
+        try:
+          with CM("for_else_exc_ub", exc_log):
+            for i in range(2):
+              if i == 10:
+                break
+            else:
+              raise Exception("from_for_else_ub")
+        except Exception:
+          exc_log.append("caught_for_else_ub")
+
+        try:
+          with CM("while_else_exc", exc_log):
+            k = 0
+            while k < 2:
+              k += 1
+            else:
+              raise Exception("from_while_else")
+        except Exception:
+          exc_log.append("caught_while_else")
+
+        # Exception caught inside loop body still runs else
+        for_caught_in_body_else = False
+        for i in range(3):
+          try:
+            if i == 1:
+              raise Exception("inner")
+          except Exception:
+            exc_log.append("for_caught_inner")
+        else:
+          for_caught_in_body_else = True
+
+        while_caught_in_body_else = False
+        k = 0
+        while k < 3:
+          k += 1
+          try:
+            if k == 2:
+              raise Exception("inner")
+          except Exception:
+            exc_log.append("while_caught_inner")
+        else:
+          while_caught_in_body_else = True
+
+        # Exception suppressed by with inside body runs else; wrapping with skips else
+        for_inner_sup_else = False
+        for i in range(2):
+          with SuppressCM("for_in_" + str(i), exc_log):
+            if i == 0:
+              raise Exception("suppressed")
+        else:
+          for_inner_sup_else = True
+
+        for_outer_sup_else = False
+        with SuppressCM("for_out", exc_log):
+          for i in range(2):
+            if i == 0:
+              raise Exception("escapes_loop")
+          else:
+            for_outer_sup_else = True
+
+        while_inner_sup_else = False
+        k = 0
+        while k < 2:
+          k += 1
+          with SuppressCM("while_in_" + str(k), exc_log):
+            if k == 1:
+              raise Exception("suppressed")
+        else:
+          while_inner_sup_else = True
+
+        while_outer_sup_else = False
+        with SuppressCM("while_out", exc_log):
+          k = 0
+          while k < 2:
+            k += 1
+            if k == 1:
+              raise Exception("escapes_loop")
+          else:
+            while_outer_sup_else = True
+
+        # Exception raised mid-iteration by generator __next__ or while condition skips else
+        def failing_gen():
+          yield 1
+          raise Exception("gen_boom")
+
+        iter_exc_seen = []
+        iter_exc_else = False
+        with CM("iter_exc_cm", exc_log):
+          try:
+            for v in failing_gen():
+              iter_exc_seen.append(v)
+            else:
+              iter_exc_else = True
+          except Exception:
+            exc_log.append("caught_iter_exc")
+
+        cond_calls = 0
+        def failing_cond():
+          global cond_calls
+          cond_calls += 1
+          if cond_calls == 2:
+            raise Exception("cond_boom")
+          return True
+
+        cond_exc_iters = 0
+        cond_exc_else = False
+        with CM("cond_exc_cm", exc_log):
+          try:
+            while failing_cond():
+              cond_exc_iters += 1
+            else:
+              cond_exc_else = True
+          except Exception:
+            exc_log.append("caught_cond_exc")
+
+        # finally overriding break with continue still runs else
+        for_fin_cont_else = False
+        for i in range(2):
+          try:
+            break
+          finally:
+            continue
+        else:
+          for_fin_cont_else = True
+
+        while_fin_cont_else = False
+        k = 0
+        while k < 2:
+          k += 1
+          try:
+            break
+          finally:
+            continue
+        else:
+          while_fin_cont_else = True
+
+        # finally overriding raise or normal completion with break skips else
+        for_fin_break_from_raise_else = False
+        for i in range(2):
+          try:
+            raise Exception("swallowed_by_break")
+          finally:
+            break
+        else:
+          for_fin_break_from_raise_else = True
+
+        while_fin_break_from_raise_else = False
+        k = 0
+        while k < 2:
+          k += 1
+          try:
+            raise Exception("swallowed_by_break")
+          finally:
+            break
+        else:
+          while_fin_break_from_raise_else = True
+
+        for_fin_break_normal_else = False
+        for i in range(2):
+          try:
+            pass
+          finally:
+            break
+        else:
+          for_fin_break_normal_else = True
+
+        while_fin_break_normal_else = False
+        k = 0
+        while k < 2:
+          k += 1
+          try:
+            pass
+          finally:
+            break
+        else:
+          while_fin_break_normal_else = True
+
+        # Return from loop body through try/finally and with skips else
+        def return_from_for_through_cleanup():
+          for i in range(2):
+            try:
+              with CM("ret_for", exc_log):
+                return "for_ret"
+            finally:
+              exc_log.append("ret_for_fin")
+          else:
+            exc_log.append("ret_for_else_should_not_run")
+
+        def return_from_while_through_cleanup():
+          k = 0
+          while k < 2:
+            try:
+              with CM("ret_while", exc_log):
+                return "while_ret"
+            finally:
+              exc_log.append("ret_while_fin")
+            k += 1
+          else:
+            exc_log.append("ret_while_else_should_not_run")
+
+        ret_for_val = return_from_for_through_cleanup()
+        ret_while_val = return_from_while_through_cleanup()
+        """);
+    assertEquals(true, getVariable("for_caught_in_body_else"));
+    assertEquals(true, getVariable("while_caught_in_body_else"));
+    assertEquals(true, getVariable("for_inner_sup_else"));
+    assertEquals(false, getVariable("for_outer_sup_else"));
+    assertEquals(true, getVariable("while_inner_sup_else"));
+    assertEquals(false, getVariable("while_outer_sup_else"));
+    assertEquals(new Script.PyjList(List.of(1)), getVariable("iter_exc_seen"));
+    assertEquals(false, getVariable("iter_exc_else"));
+    assertEquals(1, getVariable("cond_exc_iters"));
+    assertEquals(false, getVariable("cond_exc_else"));
+    assertEquals(true, getVariable("for_fin_cont_else"));
+    assertEquals(true, getVariable("while_fin_cont_else"));
+    assertEquals(false, getVariable("for_fin_break_from_raise_else"));
+    assertEquals(false, getVariable("while_fin_break_from_raise_else"));
+    assertEquals(false, getVariable("for_fin_break_normal_else"));
+    assertEquals(false, getVariable("while_fin_break_normal_else"));
+    assertEquals("for_ret", getVariable("ret_for_val"));
+    assertEquals("while_ret", getVariable("ret_while_val"));
+    assertEquals(
+        new Script.PyjList(
+            List.of(
+                "exit:for_else_exc",
+                "caught_for_else",
+                "exit:for_else_exc_ub",
+                "caught_for_else_ub",
+                "exit:while_else_exc",
+                "caught_while_else",
+                "for_caught_inner",
+                "while_caught_inner",
+                "sup:for_in_0",
+                "sup:for_in_1",
+                "sup:for_out",
+                "sup:while_in_1",
+                "sup:while_in_2",
+                "sup:while_out",
+                "caught_iter_exc",
+                "exit:iter_exc_cm",
+                "caught_cond_exc",
+                "exit:cond_exc_cm",
+                "exit:ret_for",
+                "ret_for_fin",
+                "exit:ret_while",
+                "ret_while_fin")),
+        getVariable("exc_log"));
+  }
+
+  @Test
+  void breakOrContinueInTopLevelLoopElseThrows() {
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            execute(
+                """
+                for i in range(2):
+                  pass
+                else:
+                  break
+                """));
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            execute(
+                """
+                while False:
+                  pass
+                else:
+                  continue
+                """));
+  }
+
   private Object getVariable(String variableName) {
     return getVariable(Object.class, variableName);
   }

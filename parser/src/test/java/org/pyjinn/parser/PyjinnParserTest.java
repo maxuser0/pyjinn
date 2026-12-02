@@ -2635,6 +2635,53 @@ class PyjinnParserTest {
     assertName("y", starred.get("value"));
   }
 
+  @Test
+  void forElseStatement() throws Exception {
+    var parserOutput =
+        parseTrees(
+            """
+            for x in items:
+              pass
+            else:
+              y = 1
+            """);
+    var ast = parserOutput.jsonAst();
+
+    var forNode = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("For", forNode.get("type").getAsString());
+    assertName("x", forNode.get("target"));
+    assertName("items", forNode.get("iter"));
+
+    var orelse = forNode.get("orelse").getAsJsonArray();
+    assertEquals(1, orelse.size());
+    var assign = orelse.get(0).getAsJsonObject();
+    assertEquals("Assign", assign.get("type").getAsString());
+    assertName("y", assign.get("targets").getAsJsonArray().get(0));
+  }
+
+  @Test
+  void whileElseStatement() throws Exception {
+    var parserOutput =
+        parseTrees(
+            """
+            while cond:
+              pass
+            else:
+              y = 1
+            """);
+    var ast = parserOutput.jsonAst();
+
+    var whileNode = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("While", whileNode.get("type").getAsString());
+    assertName("cond", whileNode.get("test"));
+
+    var orelse = whileNode.get("orelse").getAsJsonArray();
+    assertEquals(1, orelse.size());
+    var assign = orelse.get(0).getAsJsonObject();
+    assertEquals("Assign", assign.get("type").getAsString());
+    assertName("y", assign.get("targets").getAsJsonArray().get(0));
+  }
+
   private JsonElement getSingletonStatement(JsonElement astRoot) {
     var module = astRoot.getAsJsonObject();
     assertEquals("Module", module.get("type").getAsString());
