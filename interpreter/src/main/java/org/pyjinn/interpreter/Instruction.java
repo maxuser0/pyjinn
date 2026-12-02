@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -135,50 +136,157 @@ sealed interface Instruction {
         return generator.startNext(context, filename, lineno);
       }
 
+      return invokeCallable(filename, lineno, context, caller, paramValues);
+    }
+
+    private static Context invokeCallable(
+        String filename, int lineno, Context context, Object target, List<Object> paramValues) {
       // Translate x(...) to x.__call__(...).
-      var callMethod = getMethod(caller, "__call__");
+      var callMethod = getSpecialMethod(target, "__call__");
       if (callMethod != null) {
         var methodParams = new ArrayList<Object>(paramValues.size() + 1);
-        methodParams.add(caller);
+        methodParams.add(target);
         methodParams.addAll(paramValues);
-        return executeCompiledFunction(
-            filename, lineno, context, callMethod, methodParams.toArray());
+        return invokeFunction(filename, lineno, context, callMethod, methodParams.toArray());
       }
 
-      // Effective caller may be a function that's being delegated to.
-      var effectiveCaller = caller;
-
-      // Specialize handling of CtorFunction so instructions can be interrupted.
-      if (effectiveCaller instanceof Script.PyjClass pyjClass) {
-        if (pyjClass.ctor instanceof CtorFunction ctor) {
-          var ctorParams = new ArrayList<Object>(paramValues.size() + 1);
-          ctorParams.add(new PyjObject(pyjClass));
-          ctorParams.addAll(paramValues);
-          return executeCompiledFunction(
-              filename, lineno, context, ctor.function(), ctorParams.toArray());
+      // Specialize handling of PyjClass instantiation so __init__ instructions can be interrupted.
+      if (target instanceof Script.PyjClass pyjClass) {
+        if (pyjClass.ctor instanceof UserClassCtor) {
+          var self = new PyjObject(pyjClass);
+          var initMember = pyjClass.lookupMember("__init__");
+          if (initMember == null) {
+            Function.expectNumParams(paramValues.toArray(), 0, pyjClass.name + ".__init__");
+            context.pushData(self);
+            ++context.ip;
+            return context;
+          }
+          if (initMember instanceof PyjClass.MemberLookup.InstanceMethod(var fn, var unusedOwner)) {
+            var ctorParams = new ArrayList<Object>(paramValues.size() + 1);
+            ctorParams.add(self);
+            ctorParams.addAll(paramValues);
+            if (fn instanceof BoundFunction boundInit) {
+              return executeCompiledFunction(
+                  filename, lineno, context, boundInit, ctorParams.toArray(), /* isCtor= */ true);
+            }
+            try {
+              context.enterFunction(filename, lineno);
+              Object result = fn.call(context.env(), ctorParams.toArray());
+              if (result != null) {
+                throw new IllegalArgumentException(
+                    "%s.__init__() should return None, not '%s'"
+                        .formatted(pyjClass.name, getSimpleTypeName(result)));
+              }
+              context.pushData(self);
+              ++context.ip;
+              return context;
+            } finally {
+              context.leaveFunction();
+            }
+          }
+          try {
+            context.enterFunction(filename, lineno);
+            Object result =
+                UserClassCtor.invokeInitMember(
+                    context.env(), pyjClass, self, initMember, paramValues.toArray());
+            if (result != null) {
+              throw new IllegalArgumentException(
+                  "%s.__init__() should return None, not '%s'"
+                      .formatted(pyjClass.name, getSimpleTypeName(result)));
+            }
+            context.pushData(self);
+            ++context.ip;
+            return context;
+          } finally {
+            context.leaveFunction();
+          }
         }
-        if (pyjClass.ctor instanceof BoundFunction func) {
-          return executeCompiledFunction(filename, lineno, context, func, paramValues.toArray());
-        }
+        return invokeFunction(filename, lineno, context, pyjClass.ctor, paramValues.toArray());
       }
 
       // Specialize handling of BoundMethod so instructions can be interrupted.
-      if (effectiveCaller instanceof Script.BoundMethod binding) {
-        if (binding.object() instanceof PyjObject pyjObject) {
-          var method = pyjObject.__class__.instanceMethods.get(binding.methodName());
-          if (method != null && method instanceof BoundFunction function) {
-            var methodParams = new ArrayList<Object>(paramValues.size() + 1);
-            methodParams.add(pyjObject);
-            methodParams.addAll(paramValues);
-            return executeCompiledFunction(
-                filename, lineno, context, function, methodParams.toArray());
+      if (target instanceof Script.BoundMethod binding) {
+        if (binding.object() instanceof PyjSuper pyjSuper) {
+          var member = pyjSuper.lookupMember(binding.methodName());
+          if (member == null) {
+            throw new NoSuchElementException(
+                "'super' object has no attribute '%s'".formatted(binding.methodName()));
           }
-
-          // If PyjObject's field is assigned to a function, make that function the effective
-          // caller.
-          var field = pyjObject.__dict__.get(binding.methodName());
-          if (field != null && field instanceof Function function) {
-            effectiveCaller = function;
+          if (member instanceof PyjClass.MemberLookup.ClassAttr(var value)) {
+            return invokeCallable(filename, lineno, context, value, paramValues);
+          } else if (member
+              instanceof PyjClass.MemberLookup.InstanceMethod(var fn, var unusedOwner)) {
+            if (pyjSuper.selfInstance != null) {
+              var methodParams = new ArrayList<Object>(paramValues.size() + 1);
+              methodParams.add(pyjSuper.selfInstance);
+              methodParams.addAll(paramValues);
+              return invokeFunction(filename, lineno, context, fn, methodParams.toArray());
+            } else {
+              return invokeFunction(filename, lineno, context, fn, paramValues.toArray());
+            }
+          } else if (member instanceof PyjClass.MemberLookup.ClassMethod(var fn, var unusedOwner)) {
+            var methodParams = new ArrayList<Object>(paramValues.size() + 1);
+            methodParams.add(pyjSuper.selfClass);
+            methodParams.addAll(paramValues);
+            return invokeFunction(filename, lineno, context, fn, methodParams.toArray());
+          } else if (member
+              instanceof PyjClass.MemberLookup.StaticMethod(var fn, var unusedOwner)) {
+            return invokeFunction(filename, lineno, context, fn, paramValues.toArray());
+          }
+        } else if (binding.object() instanceof PyjClass pyjClass) {
+          var member = pyjClass.lookupMember(binding.methodName());
+          if (member != null) {
+            if (member instanceof PyjClass.MemberLookup.ClassAttr(var value)) {
+              return invokeCallable(filename, lineno, context, value, paramValues);
+            } else if (member
+                instanceof PyjClass.MemberLookup.ClassMethod(var fn, var unusedOwner)) {
+              var methodParams = new ArrayList<Object>(paramValues.size() + 1);
+              methodParams.add(pyjClass);
+              methodParams.addAll(paramValues);
+              return invokeFunction(filename, lineno, context, fn, methodParams.toArray());
+            } else if (member
+                instanceof PyjClass.MemberLookup.StaticMethod(var fn, var unusedOwner)) {
+              return invokeFunction(filename, lineno, context, fn, paramValues.toArray());
+            } else if (member
+                instanceof PyjClass.MemberLookup.InstanceMethod(var fn, var unusedOwner)) {
+              return invokeFunction(filename, lineno, context, fn, paramValues.toArray());
+            }
+          }
+          var typeMember = PyjClass.TYPE.lookupMember(binding.methodName());
+          if (typeMember instanceof PyjClass.MemberLookup.InstanceMethod(var fn, var unusedOwner)) {
+            var methodParams = new ArrayList<Object>(paramValues.size() + 1);
+            methodParams.add(pyjClass);
+            methodParams.addAll(paramValues);
+            return invokeFunction(filename, lineno, context, fn, methodParams.toArray());
+          }
+        } else if (binding.object() instanceof PyjObject pyjObject) {
+          if (pyjObject.__dict__ != null && pyjObject.__dict__.__contains__(binding.methodName())) {
+            var field = pyjObject.__dict__.__getitem__(binding.methodName());
+            return invokeCallable(filename, lineno, context, field, paramValues);
+          }
+          var member =
+              pyjObject.__class__ != null
+                  ? pyjObject.__class__.lookupMember(binding.methodName())
+                  : null;
+          if (member != null) {
+            if (member instanceof PyjClass.MemberLookup.ClassAttr(var value)) {
+              return invokeCallable(filename, lineno, context, value, paramValues);
+            } else if (member
+                instanceof PyjClass.MemberLookup.InstanceMethod(var fn, var unusedOwner)) {
+              var methodParams = new ArrayList<Object>(paramValues.size() + 1);
+              methodParams.add(pyjObject);
+              methodParams.addAll(paramValues);
+              return invokeFunction(filename, lineno, context, fn, methodParams.toArray());
+            } else if (member
+                instanceof PyjClass.MemberLookup.ClassMethod(var fn, var unusedOwner)) {
+              var methodParams = new ArrayList<Object>(paramValues.size() + 1);
+              methodParams.add(pyjObject.__class__);
+              methodParams.addAll(paramValues);
+              return invokeFunction(filename, lineno, context, fn, methodParams.toArray());
+            } else if (member
+                instanceof PyjClass.MemberLookup.StaticMethod(var fn, var unusedOwner)) {
+              return invokeFunction(filename, lineno, context, fn, paramValues.toArray());
+            }
           }
         } else if (binding.object() instanceof Sendable sendable
             && binding.methodName().equals("send")) {
@@ -193,17 +301,13 @@ sealed interface Instruction {
         }
       }
 
-      if (effectiveCaller instanceof Script.PyjClass pyjClass) {
-        effectiveCaller = pyjClass.ctor;
-      }
-
-      if (effectiveCaller instanceof Function function) {
+      if (target instanceof Function function) {
         return invokeFunction(filename, lineno, context, function, paramValues.toArray());
       }
 
       throw new IllegalArgumentException(
           String.format(
-              "'%s' is not callable", caller == null ? "NoneType" : caller.getClass().getName()));
+              "'%s' is not callable", target == null ? "NoneType" : target.getClass().getName()));
     }
 
     static BoundFunction getMethod(Object object, String methodName) {
@@ -215,7 +319,11 @@ sealed interface Instruction {
 
     static Function getSpecialMethod(Object object, String methodName) {
       if (object instanceof PyjObject pyjObject && pyjObject.__class__ != null) {
-        return pyjObject.__class__.instanceMethods.get(methodName);
+        var member = pyjObject.__class__.lookupMember(methodName);
+        if (member instanceof PyjClass.MemberLookup.InstanceMethod(var fn, var unusedOwner)) {
+          return fn;
+        }
+        return null;
       }
       return null;
     }
@@ -303,11 +411,22 @@ sealed interface Instruction {
 
     public static Context executeCompiledFunction(
         String filename, int lineno, Context context, BoundFunction function, Object[] params) {
+      return executeCompiledFunction(
+          filename, lineno, context, function, params, /* isCtor= */ false);
+    }
+
+    public static Context executeCompiledFunction(
+        String filename,
+        int lineno,
+        Context context,
+        BoundFunction function,
+        Object[] params,
+        boolean isCtor) {
       if (function.isHalted()) {
         ++context.ip;
         return context;
       } else if (function.functionDef().isAsync()) {
-        var localContext = function.initLocalContext(context, params, function.isCtor());
+        var localContext = function.initLocalContext(context, params, isCtor);
         // Set IP to -1 to indicate that it's in its initial state that cannot be jumped back to.
         localContext.ip = -1;
         context.pushData(new Coroutine(localContext));
@@ -315,8 +434,7 @@ sealed interface Instruction {
         return context;
       } else if (function.functionDef().hasYieldExpression()) {
         // Treat functions with yield expressions as generators.
-        var localContext =
-            function.initLocalContext(/* callingContext= */ context, params, function.isCtor());
+        var localContext = function.initLocalContext(/* callingContext= */ context, params, isCtor);
         // Set IP to -1 to indicate that it's in its initial state that cannot be jumped back to.
         localContext.ip = -1;
         context.pushData(new Generator(localContext));
@@ -324,8 +442,7 @@ sealed interface Instruction {
         return context;
       } else {
         context.enterFunction(filename, lineno);
-        var localContext =
-            function.initLocalContext(/* callingContext= */ context, params, function.isCtor());
+        var localContext = function.initLocalContext(/* callingContext= */ context, params, isCtor);
         return localContext;
       }
     }
@@ -491,12 +608,7 @@ sealed interface Instruction {
     }
   }
 
-  record DataclassDefaultCtor(FunctionDef functionDef, Code code) {}
-
-  record CompiledClass(
-      ClassDef classDef,
-      List<Code> compiledMethods,
-      Optional<ClassDef.DataclassCtorFactory> dataclassCtorFactory) {}
+  record CompiledClass(ClassDef classDef, List<Code> compiledMethods) {}
 
   record DefineClass(
       CompiledClass compiledClass, java.util.function.Function<FunctionDef, Code> functionCompiler)
@@ -507,17 +619,7 @@ sealed interface Instruction {
       var type = new PyjClassContainer(classDef.identifier().name());
       context.set(
           classDef.identifier().name(),
-          classDef.create(
-              context,
-              type,
-              compiledClass.compiledMethods(),
-              compiledClass
-                  .dataclassCtorFactory()
-                  .map(
-                      factory -> {
-                        var func = factory.createFunctionDef(type);
-                        return new DataclassDefaultCtor(func, functionCompiler.apply(func));
-                      })));
+          classDef.create(context, type, compiledClass.compiledMethods(), functionCompiler));
       ++context.ip;
       return context;
     }
@@ -525,18 +627,12 @@ sealed interface Instruction {
     @Override
     public int stackOffset() {
       var classDef = compiledClass.classDef();
-      int offset =
-          -classDef.methodDefs().stream()
-              .map(m -> m.defaults().size() + m.keywordDefaults().size())
-              .mapToInt(Integer::intValue)
+      int offset = -classDef.bases().size();
+      offset -= (int) classDef.fields().stream().filter(f -> f.defaultValue().isPresent()).count();
+      offset -=
+          classDef.methodDefs().stream()
+              .mapToInt(m -> m.defaults().size() + m.keywordDefaults().size())
               .sum();
-
-      if (classDef.getDataclassDecorator().isEmpty()
-          || classDef.methodDefs().stream()
-              .noneMatch(methodDef -> methodDef.identifier().name().equals("__init__"))) {
-        offset -=
-            (int) classDef.fields().stream().filter(f -> f.defaultValue().isPresent()).count();
-      }
       return offset;
     }
   }
@@ -544,7 +640,8 @@ sealed interface Instruction {
   record DataclassDefaultInit(Script.DataclassDefaultInit dataclassInit) implements Instruction {
     @Override
     public Context execute(Context context) {
-      context.pushData(dataclassInit.create(context));
+      dataclassInit.init(context);
+      context.pushData(null);
       ++context.ip;
       return context;
     }

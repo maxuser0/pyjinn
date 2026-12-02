@@ -32,6 +32,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
@@ -535,6 +536,19 @@ public class Script {
 
     private ClassDef parseClassDef(JsonElement element) {
       var identifier = new Identifier(getAttr(element, "name").getAsString());
+      var basesAttr = getAttr(element, "bases");
+      List<Expression> bases =
+          (basesAttr == null || basesAttr.isJsonNull())
+              ? List.of()
+              : StreamSupport.stream(basesAttr.getAsJsonArray().spliterator(), false)
+                  .map(this::parseExpression)
+                  .toList();
+      var keywordsAttr = getAttr(element, "keywords");
+      if (keywordsAttr != null
+          && !keywordsAttr.isJsonNull()
+          && !keywordsAttr.getAsJsonArray().isEmpty()) {
+        throw new IllegalArgumentException("Class definition keyword arguments are not supported");
+      }
       scopeParseStateStack.push(ScopeParseState.createClassScope());
       try {
         var fields = new ArrayList<ClassFieldDef>();
@@ -561,7 +575,7 @@ public class Script {
                   }
                 });
         return new ClassDef(
-            getLineno(element), identifier, getDecorators(element), fields, methodDefs);
+            getLineno(element), identifier, bases, getDecorators(element), fields, methodDefs);
       } finally {
         scopeParseStateStack.pop();
         defineVariables(identifier);
@@ -1333,7 +1347,8 @@ public class Script {
       List<Object> defaults,
       List<Object> keywordDefaults,
       Code code,
-      boolean isCtor, // If true, require null return value and swap new instance in its place.
+      PyjClassContainer
+          definingClass, // Non-null for methods defined in a class body (for super()).
       AtomicInteger zombieCounter)
       implements Function {
     public BoundFunction(
@@ -1348,7 +1363,7 @@ public class Script {
           defaults,
           keywordDefaults,
           code,
-          /* isCtor= */ false,
+          /* definingClass= */ null,
           new AtomicInteger());
     }
 
@@ -1358,9 +1373,15 @@ public class Script {
         List<Object> defaults,
         List<Object> keywordDefaults,
         Code code,
-        boolean isCtor) {
+        PyjClassContainer definingClass) {
       this(
-          function, enclosingContext, defaults, keywordDefaults, code, isCtor, new AtomicInteger());
+          function,
+          enclosingContext,
+          defaults,
+          keywordDefaults,
+          code,
+          definingClass,
+          new AtomicInteger());
     }
 
     @Override
@@ -1560,6 +1581,16 @@ public class Script {
             "%s() missing %d required argument(s): %s"
                 .formatted(functionDef.identifier.name(), unassignedArgs.size(), unassignedArgs));
       }
+      if (definingClass != null && !args.isEmpty()) {
+        localContext.superThisClass = definingClass;
+        localContext.superSelfContext = localContext;
+        localContext.superSelfIndex =
+            localContext.code.variableNameToIndex.apply(args.get(0).identifier().name());
+      } else if ("<listcomp>".equals(functionDef.identifier().name())) {
+        localContext.superThisClass = enclosingContext.superThisClass;
+        localContext.superSelfContext = enclosingContext.superSelfContext;
+        localContext.superSelfIndex = enclosingContext.superSelfIndex;
+      }
       return localContext;
     }
 
@@ -1569,15 +1600,52 @@ public class Script {
     }
   }
 
-  public record CtorFunction(PyjClassContainer type, BoundFunction function) implements Function {
+  public record UserClassCtor(PyjClassContainer type) implements Function {
     @Override
     public Object call(Environment env, Object... params) {
-      Object[] ctorParams = new Object[params.length + 1];
-      var self = new PyjObject(type.get());
-      ctorParams[0] = self;
-      System.arraycopy(params, 0, ctorParams, 1, params.length);
-      function.call(env, ctorParams);
+      var pyjClass = type.get();
+      var self = new PyjObject(pyjClass);
+      var initMember = pyjClass.lookupMember("__init__");
+      if (initMember == null) {
+        Function.expectNumParams(params, 0, pyjClass.name + ".__init__");
+        return self;
+      }
+      Object result = invokeInitMember(env, pyjClass, self, initMember, params);
+      if (result != null) {
+        throw new IllegalArgumentException(
+            "%s.__init__() should return None, not '%s'"
+                .formatted(pyjClass.name, getSimpleTypeName(result)));
+      }
       return self;
+    }
+
+    static Object invokeInitMember(
+        Environment env,
+        PyjClass pyjClass,
+        PyjObject self,
+        PyjClass.MemberLookup initMember,
+        Object[] params) {
+      if (initMember instanceof PyjClass.MemberLookup.InstanceMethod(var fn, var unusedOwner)) {
+        Object[] ctorParams = new Object[params.length + 1];
+        ctorParams[0] = self;
+        System.arraycopy(params, 0, ctorParams, 1, params.length);
+        return fn.call(env, ctorParams);
+      } else if (initMember instanceof PyjClass.MemberLookup.ClassMethod(var fn, var unusedOwner)) {
+        Object[] ctorParams = new Object[params.length + 1];
+        ctorParams[0] = pyjClass;
+        System.arraycopy(params, 0, ctorParams, 1, params.length);
+        return fn.call(env, ctorParams);
+      } else if (initMember
+          instanceof PyjClass.MemberLookup.StaticMethod(var fn, var unusedOwner)) {
+        return fn.call(env, params);
+      } else if (initMember instanceof PyjClass.MemberLookup.ClassAttr(var value)) {
+        if (value instanceof Function fn) {
+          return fn.call(env, params);
+        }
+        throw new IllegalArgumentException(
+            "'%s' object is not callable".formatted(getSimpleTypeName(value)));
+      }
+      throw new IllegalStateException("Unexpected member lookup: " + initMember);
     }
   }
 
@@ -1695,16 +1763,16 @@ public class Script {
 
   public record ClassFieldDef(Identifier identifier, Optional<Expression> defaultValue) {}
 
-  public record DataclassDefaultInit(PyjClassContainer type, List<ClassFieldDef> fields, int lineno)
-      implements Statement {
-    public PyjObject create(Context context) {
-      var object = new PyjObject(type.get());
-      for (var field : fields) {
-        // TODO(maxuser): Support lookup of ClassFieldDef by variable index.
-        String name = field.identifier().name();
-        object.__dict__.__setitem__(name, context.get(name));
+  public record ResolvedDataclassField(String name, boolean hasDefault, Object defaultValue) {}
+
+  public record DataclassInfo(List<ResolvedDataclassField> fields, boolean isFrozen) {}
+
+  public record DataclassDefaultInit(List<String> fieldNames, int lineno) implements Statement {
+    public void init(Context context) {
+      var self = (PyjObject) context.variables.get(0);
+      for (int i = 0; i < fieldNames.size(); ++i) {
+        self.__dict__.__setitem__(fieldNames.get(i), context.variables.get(i + 1));
       }
-      return object;
     }
 
     @Override
@@ -1741,6 +1809,7 @@ public class Script {
   public record ClassDef(
       int lineno,
       Identifier identifier,
+      List<Expression> bases,
       List<Decorator> decorators,
       List<ClassFieldDef> fields,
       List<FunctionDef> methodDefs)
@@ -1756,39 +1825,35 @@ public class Script {
               .noneMatch(methodDef -> methodDef.identifier().name().equals("__init__"));
     }
 
-    interface DataclassCtorFactory {
-      FunctionDef createFunctionDef(PyjClassContainer type);
-    }
-
-    DataclassCtorFactory getDataclassCtorFactory() {
-      // Validate that all fields with default values appear after all fields without defaults.
-      List<Expression> defaults = new ArrayList<>();
+    void validateStandaloneDataclassFields() {
+      boolean seenDefault = false;
       for (var field : fields) {
         if (field.defaultValue().isPresent()) {
-          defaults.add(field.defaultValue().get());
-        } else if (!defaults.isEmpty()) {
+          seenDefault = true;
+        } else if (seenDefault) {
           throw new IllegalArgumentException(
               "non-default argument '%s' follows default argument"
                   .formatted(field.identifier().name()));
         }
       }
-
-      var args = fields.stream().map(f -> new FunctionArg(f.identifier)).toList();
-      var argNames = fields.stream().map(f -> f.identifier.name()).toList();
-      var argNameToIndex = new HashMap<String, Integer>();
-      for (int i = 0; i < argNames.size(); ++i) {
-        argNameToIndex.put(argNames.get(i), i);
-      }
-      java.util.function.Function<String, Integer> argNameToIndexFunc = argNameToIndex::get;
-      return type -> generateDataclassCtor(args, defaults, argNameToIndexFunc, argNames, type);
     }
 
-    FunctionDef generateDataclassCtor(
-        List<FunctionArg> args,
-        List<Expression> defaults,
-        java.util.function.Function<String, Integer> argNameToIndex,
-        List<String> argNames,
-        PyjClassContainer type) {
+    private FunctionDef buildDataclassInitFunctionDef(List<ResolvedDataclassField> allFields) {
+      var args = new ArrayList<FunctionArg>(allFields.size() + 1);
+      var argNames = new ArrayList<String>(allFields.size() + 1);
+      var argNameToIndex = new HashMap<String, Integer>();
+      args.add(new FunctionArg(new Identifier("$self")));
+      argNames.add("$self");
+      argNameToIndex.put("$self", 0);
+
+      for (int i = 0; i < allFields.size(); ++i) {
+        var name = allFields.get(i).name();
+        args.add(new FunctionArg(new Identifier(name)));
+        argNames.add(name);
+        argNameToIndex.put(name, i + 1);
+      }
+
+      var fieldNames = allFields.stream().map(ResolvedDataclassField::name).toList();
       return new FunctionDef(
           lineno,
           identifier.name(),
@@ -1797,136 +1862,239 @@ public class Script {
           args,
           /* vararg= */ Optional.empty(),
           /* kwarg= */ Optional.empty(),
-          defaults,
+          /* defaults= */ List.of(),
           /* keywordOnlyArgs= */ List.of(),
           /* keywordDefaults= */ List.of(),
-          new DataclassDefaultInit(type, fields, lineno),
+          new DataclassDefaultInit(fieldNames, lineno),
           /* globals= */ Set.of(),
           /* nonlocals= */ Set.of(),
-          /* localVariableNameToIndex= */ argNameToIndex,
+          /* localVariableNameToIndex= */ argNameToIndex::get,
           /* localVariableNames= */ argNames,
           /* hasYieldExpression= */ false,
           /* isAsync= */ false);
+    }
+
+    private List<PyjClass> resolveBases(Object[] rawBases) {
+      var expanded = new ArrayList<Object>();
+      for (Object rawBase : rawBases) {
+        if (rawBase instanceof Instruction.StarredValue starred) {
+          Object value = starred.value();
+          if (value == null) {
+            throw new IllegalArgumentException(
+                "argument after * in class bases must be an iterable, not None");
+          }
+          value = Script.promoteArrayToTuple(value);
+          if (value instanceof Iterable<?> iterable) {
+            for (Object element : iterable) {
+              expanded.add(element);
+            }
+          } else {
+            throw new IllegalArgumentException(
+                "argument after * in class bases must be an iterable, not '%s'"
+                    .formatted(getSimpleTypeName(value)));
+          }
+        } else {
+          expanded.add(rawBase);
+        }
+      }
+      if (expanded.isEmpty()) {
+        return List.of(PyjClass.OBJECT_TYPE);
+      }
+      var resolvedBases = new ArrayList<PyjClass>(expanded.size());
+      var seen = new HashSet<PyjClass>();
+      for (Object baseObj : expanded) {
+        if (!(baseObj instanceof PyjClass baseClass)) {
+          throw new IllegalArgumentException(
+              "class '%s' cannot inherit from '%s': base must be a Pyjinn class"
+                  .formatted(identifier.name(), getSimpleTypeName(baseObj)));
+        }
+        if (!baseClass.isSubclassable) {
+          throw new IllegalArgumentException(
+              "type '%s' is not an acceptable base type".formatted(baseClass.name));
+        }
+        if (!seen.add(baseClass)) {
+          throw new IllegalArgumentException("duplicate base class " + baseClass.name);
+        }
+        resolvedBases.add(baseClass);
+      }
+      return List.copyOf(resolvedBases);
     }
 
     PyjClass create(
         Context context,
         PyjClassContainer type,
         List<Code> compiledMethods,
-        Optional<Instruction.DataclassDefaultCtor> dataclassDefaultCtor) {
-      Function ctor = null;
-      Optional<Decorator> dataclass = getDataclassDecorator();
-      var instanceMethods = new HashMap<String, Function>();
-      var classLevelMethods = new HashMap<String, ClassLevelMethod>();
-      int methodIndex = -1; // Index into compiledMethods.
-      for (var methodDef : methodDefs) {
-        ++methodIndex;
-        String methodName = methodDef.identifier().name();
-        var defaults = new ArrayList<Object>();
-        for (int i = 0; i < methodDef.defaults().size(); ++i) {
-          defaults.add(context.popData());
+        java.util.function.Function<FunctionDef, Code> functionCompiler) {
+      // Pop method defaults in reverse order of how compileClassDef pushed them.
+      var allMethodDefaults =
+          new ArrayList<List<Object>>(Collections.nCopies(methodDefs.size(), null));
+      var allMethodKeywordDefaults =
+          new ArrayList<List<Object>>(Collections.nCopies(methodDefs.size(), null));
+      for (int methodIndex = methodDefs.size() - 1; methodIndex >= 0; --methodIndex) {
+        var methodDef = methodDefs.get(methodIndex);
+        int kwCount = methodDef.keywordDefaults().size();
+        var kwDefaults = new Object[kwCount];
+        for (int i = kwCount - 1; i >= 0; --i) {
+          kwDefaults[i] = context.popData();
         }
-        var keywordDefaults = new ArrayList<Object>();
-        for (int i = 0; i < methodDef.keywordDefaults().size(); ++i) {
-          keywordDefaults.add(context.popData());
+        int defCount = methodDef.defaults().size();
+        var defList = new Object[defCount];
+        for (int i = defCount - 1; i >= 0; --i) {
+          defList[i] = context.popData();
         }
-        // TODO(maxuser): Support __str__/__rep__ methods for custom string output.
-        if ("__init__".equals(methodName)) {
-          ctor =
-              new CtorFunction(
-                  type,
-                  new BoundFunction(
-                      methodDef,
-                      context,
-                      defaults,
-                      keywordDefaults,
-                      compiledMethods.get(methodIndex),
-                      /* isCtor= */ true));
-          instanceMethods.put(methodName, ctor);
-        } else if (methodDef.decorators().stream().anyMatch(d -> d.name().equals("classmethod"))) {
-          classLevelMethods.put(
-              methodName,
-              new ClassLevelMethod(
-                  true,
-                  new BoundFunction(
-                      methodDef,
-                      context,
-                      defaults,
-                      keywordDefaults,
-                      compiledMethods.get(methodIndex))));
-        } else if (methodDef.decorators().stream().anyMatch(d -> d.name().equals("staticmethod"))) {
-          classLevelMethods.put(
-              methodName,
-              new ClassLevelMethod(
-                  false,
-                  new BoundFunction(
-                      methodDef,
-                      context,
-                      defaults,
-                      keywordDefaults,
-                      compiledMethods.get(methodIndex))));
-        } else {
-          instanceMethods.put(
-              methodName,
-              new BoundFunction(
-                  methodDef, context, defaults, keywordDefaults, compiledMethods.get(methodIndex)));
+        allMethodDefaults.set(methodIndex, Arrays.asList(defList));
+        allMethodKeywordDefaults.set(methodIndex, Arrays.asList(kwDefaults));
+      }
+
+      // Pop field default values in reverse order.
+      var fieldDefaults = new Object[fields.size()];
+      for (int i = fields.size() - 1; i >= 0; --i) {
+        if (fields.get(i).defaultValue().isPresent()) {
+          fieldDefaults[i] = context.popData();
         }
       }
 
-      // Create default ctor if one hasn't been defined above.
-      if (ctor == null) {
-        if (dataclass.isPresent()) {
-          ctor = getDataclassDefaultCtor(context, dataclassDefaultCtor.get());
+      // Pop base class expressions in reverse order.
+      var rawBases = new Object[bases.size()];
+      for (int i = bases.size() - 1; i >= 0; --i) {
+        rawBases[i] = context.popData();
+      }
+
+      List<PyjClass> resolvedBases = resolveBases(rawBases);
+      List<PyjClass> mroTail = PyjClass.mergeMro(resolvedBases);
+
+      Optional<Decorator> dataclass = getDataclassDecorator();
+      var instanceMethods = new HashMap<String, Function>();
+      var classLevelMethods = new HashMap<String, ClassLevelMethod>();
+      for (int methodIndex = 0; methodIndex < methodDefs.size(); ++methodIndex) {
+        var methodDef = methodDefs.get(methodIndex);
+        String methodName = methodDef.identifier().name();
+        var defaults = allMethodDefaults.get(methodIndex);
+        var keywordDefaults = allMethodKeywordDefaults.get(methodIndex);
+        var boundMethod =
+            new BoundFunction(
+                methodDef,
+                context,
+                defaults,
+                keywordDefaults,
+                compiledMethods.get(methodIndex),
+                type);
+        // TODO(maxuser): Support __str__/__rep__ methods for custom string output.
+        if (methodDef.decorators().stream().anyMatch(d -> d.name().equals("classmethod"))) {
+          classLevelMethods.put(methodName, new ClassLevelMethod(true, boundMethod));
+        } else if (methodDef.decorators().stream().anyMatch(d -> d.name().equals("staticmethod"))) {
+          classLevelMethods.put(methodName, new ClassLevelMethod(false, boundMethod));
         } else {
-          ctor =
-              (env, params) -> {
-                Function.expectNumParams(params, 0, identifier.name() + ".__init__");
-                return new PyjObject(type.get());
-              };
+          instanceMethods.put(methodName, boundMethod);
         }
+      }
+
+      final boolean isFrozen;
+      final Optional<java.util.function.Function<PyjObject, Integer>> hashMethod;
+      final Optional<java.util.function.Function<PyjObject, String>> strMethod;
+      final Optional<DataclassInfo> dataclassInfo;
+
+      if (dataclass.isPresent()) {
+        boolean thisFrozen = isFrozenDataclass(dataclass);
+        for (var ancestor : mroTail) {
+          if (ancestor.dataclassInfo.isPresent()) {
+            boolean ancestorFrozen = ancestor.dataclassInfo.get().isFrozen();
+            if (thisFrozen != ancestorFrozen) {
+              throw new IllegalArgumentException(
+                  thisFrozen
+                      ? "cannot inherit frozen dataclass '%s' from a non-frozen one '%s'"
+                          .formatted(identifier.name(), ancestor.name)
+                      : "cannot inherit non-frozen dataclass '%s' from a frozen one '%s'"
+                          .formatted(identifier.name(), ancestor.name));
+            }
+          }
+        }
+
+        var mergedFields = new LinkedHashMap<String, ResolvedDataclassField>();
+        for (var ancestor : mroTail.reversed()) {
+          if (ancestor.dataclassInfo.isPresent()) {
+            for (var f : ancestor.dataclassInfo.get().fields()) {
+              mergedFields.put(f.name(), f);
+            }
+          }
+        }
+        for (int i = 0; i < fields.size(); ++i) {
+          var field = fields.get(i);
+          boolean hasDefault = field.defaultValue().isPresent();
+          mergedFields.put(
+              field.identifier().name(),
+              new ResolvedDataclassField(
+                  field.identifier().name(), hasDefault, hasDefault ? fieldDefaults[i] : null));
+        }
+
+        List<ResolvedDataclassField> allFields = List.copyOf(mergedFields.values());
+        List<String> allFieldNames = allFields.stream().map(ResolvedDataclassField::name).toList();
+
+        if (!instanceMethods.containsKey("__init__")) {
+          var defaultValues = new ArrayList<Object>();
+          for (var field : allFields) {
+            if (field.hasDefault()) {
+              defaultValues.add(field.defaultValue());
+            } else if (!defaultValues.isEmpty()) {
+              throw new IllegalArgumentException(
+                  "non-default argument '%s' follows default argument".formatted(field.name()));
+            }
+          }
+          var initDef = buildDataclassInitFunctionDef(allFields);
+          var initCode = functionCompiler.apply(initDef);
+          instanceMethods.put(
+              "__init__",
+              new BoundFunction(
+                  initDef,
+                  context,
+                  defaultValues,
+                  /* keywordDefaults= */ List.of(),
+                  initCode,
+                  type));
+        }
+
+        isFrozen = thisFrozen;
+        hashMethod = Optional.of(dataclassHashCode(allFieldNames));
+        strMethod = Optional.of(dataclassToString(allFieldNames));
+        dataclassInfo = Optional.of(new DataclassInfo(allFields, thisFrozen));
+      } else {
+        isFrozen = mroTail.stream().anyMatch(c -> c.isFrozen);
+        hashMethod =
+            mroTail.stream()
+                .map(c -> c.hashMethod)
+                .filter(Optional::isPresent)
+                .map(Optional::get)
+                .findFirst();
+        strMethod =
+            mroTail.stream()
+                .map(c -> c.strMethod)
+                .filter(Optional::isPresent)
+                .map(Optional::get)
+                .findFirst();
+        dataclassInfo = Optional.empty();
       }
 
       type.init(
           new PyjClass(
               identifier.name(),
-              ctor,
-              isFrozenDataclass(dataclass),
+              new UserClassCtor(type),
+              isFrozen,
+              /* isSubclassable= */ true,
+              resolvedBases,
+              mroTail,
               instanceMethods,
               classLevelMethods,
-              dataclass.map(d -> dataclassHashCode(fields)),
-              dataclass.map(d -> dataclassToString(fields))));
-      if (dataclass.isEmpty()) {
-        // Class fields that depend on each other are not supported.
-        // Pop default field values in the reverse order from which they were pushed.
-        for (var field : fields) {
-          if (field.defaultValue().isPresent()) {
-            type.get().__dict__.__setitem__(field.identifier().name(), context.popData());
-          }
+              hashMethod,
+              strMethod,
+              dataclassInfo));
+
+      // Class fields that depend on each other are not supported.
+      for (int i = 0; i < fields.size(); ++i) {
+        if (fields.get(i).defaultValue().isPresent()) {
+          type.get().__dict__.__setitem__(fields.get(i).identifier().name(), fieldDefaults[i]);
         }
       }
       return type.get();
-    }
-
-    private Function getDataclassDefaultCtor(
-        Context context, Instruction.DataclassDefaultCtor dataclassDefaultCtor) {
-      // Validate that all fields with default values appear after all fields without defaults.
-      List<Object> defaultValues = new ArrayList<>();
-      for (var field : fields) {
-        if (field.defaultValue().isPresent()) {
-          defaultValues.add(context.popData());
-        } else if (!defaultValues.isEmpty()) {
-          throw new IllegalArgumentException(
-              "non-default argument '%s' follows default argument"
-                  .formatted(field.identifier().name()));
-        }
-      }
-
-      return new BoundFunction(
-          dataclassDefaultCtor.functionDef(),
-          context,
-          defaultValues,
-          /* keywordDefaults= */ List.of(),
-          dataclassDefaultCtor.code());
     }
 
     // Example of "@dataclass(frozen=True)":
@@ -1947,23 +2115,19 @@ public class Script {
     }
 
     private static java.util.function.Function<PyjObject, Integer> dataclassHashCode(
-        List<ClassFieldDef> fields) {
+        List<String> fieldNames) {
       return dataObject ->
           Objects.hash(
-              fields.stream()
-                  .map(f -> dataObject.__dict__.__getitem__(f.identifier().name()))
-                  .toArray());
+              fieldNames.stream().map(name -> dataObject.__dict__.__getitem__(name)).toArray());
     }
 
     private static java.util.function.Function<PyjObject, String> dataclassToString(
-        List<ClassFieldDef> fields) {
+        List<String> fieldNames) {
       return dataObject ->
-          fields.stream()
+          fieldNames.stream()
               .map(
-                  field -> {
-                    var fieldName = field.identifier().name();
-                    return "%s=%s".formatted(fieldName, dataObject.__dict__.__getitem__(fieldName));
-                  })
+                  fieldName ->
+                      "%s=%s".formatted(fieldName, dataObject.__dict__.__getitem__(fieldName)))
               .collect(joining(", ", dataObject.__class__.name + "(", ")"));
     }
 
@@ -1992,6 +2156,11 @@ public class Script {
                           + "\n")
               .collect(joining("\n"));
 
+      String basesString =
+          bases.isEmpty()
+              ? ""
+              : bases.stream().map(Object::toString).collect(joining(", ", "(", ")"));
+
       var fieldsString =
           fields.stream()
               .map(
@@ -2007,8 +2176,8 @@ public class Script {
               .map(m -> "\n  " + m.toString().replaceAll("\n", "\n  "))
               .collect(joining());
 
-      return "%sclass %s:%s%s"
-          .formatted(decoratorString, identifier.name(), fieldsString, methodsString);
+      return "%sclass %s%s:%s%s"
+          .formatted(decoratorString, identifier.name(), basesString, fieldsString, methodsString);
     }
   }
 
@@ -2043,17 +2212,41 @@ public class Script {
         return UNDEFINED_RESULT;
       }
 
-      var field = __dict__.get(methodName);
-      if (field != null && field instanceof Function function) {
-        return function.call(env, params);
+      if (__dict__.__contains__(methodName)) {
+        var field = __dict__.__getitem__(methodName);
+        if (field instanceof Function function) {
+          return function.call(env, params);
+        }
+        throw new IllegalArgumentException(
+            "'%s' object is not callable".formatted(getSimpleTypeName(field)));
       }
 
-      var method = __class__.instanceMethods.get(methodName);
-      if (method != null) {
+      if (__class__ == null) {
+        return UNDEFINED_RESULT;
+      }
+
+      var member = __class__.lookupMember(methodName);
+      if (member == null) {
+        return UNDEFINED_RESULT;
+      }
+      if (member instanceof PyjClass.MemberLookup.ClassAttr(var value)) {
+        if (value instanceof Function function) {
+          return function.call(env, params);
+        }
+        throw new IllegalArgumentException(
+            "'%s' object is not callable".formatted(getSimpleTypeName(value)));
+      } else if (member instanceof PyjClass.MemberLookup.InstanceMethod(var fn, var unusedOwner)) {
         Object[] methodParams = new Object[params.length + 1];
         methodParams[0] = this;
         System.arraycopy(params, 0, methodParams, 1, params.length);
-        return method.call(env, methodParams);
+        return fn.call(env, methodParams);
+      } else if (member instanceof PyjClass.MemberLookup.ClassMethod(var fn, var unusedOwner)) {
+        Object[] methodParams = new Object[params.length + 1];
+        methodParams[0] = __class__;
+        System.arraycopy(params, 0, methodParams, 1, params.length);
+        return fn.call(env, methodParams);
+      } else if (member instanceof PyjClass.MemberLookup.StaticMethod(var fn, var unusedOwner)) {
+        return fn.call(env, params);
       }
 
       return UNDEFINED_RESULT;
@@ -2063,7 +2256,9 @@ public class Script {
     public Object call(Environment env, Object... params) {
       Object result = callMethod(env, "__call__", params);
       if (result == UNDEFINED_RESULT) {
-        throw new IllegalArgumentException("'%s' object is not callable".formatted(__class__.name));
+        throw new IllegalArgumentException(
+            "'%s' object is not callable"
+                .formatted(__class__ != null ? __class__.name : "<unknown>"));
       }
       return result;
     }
@@ -2071,6 +2266,7 @@ public class Script {
     @Override
     public boolean equals(Object other) {
       if (other instanceof PyjObject pyOther
+          && __class__ != null
           && __class__ == pyOther.__class__
           && __class__.isFrozen
           && __class__.hashMethod.isPresent()) {
@@ -2082,7 +2278,7 @@ public class Script {
 
     @Override
     public int hashCode() {
-      if (__class__.hashMethod.isPresent()) {
+      if (__class__ != null && __class__.hashMethod.isPresent()) {
         return __class__.hashMethod.get().apply(this);
       } else {
         return System.identityHashCode(this);
@@ -2091,10 +2287,12 @@ public class Script {
 
     @Override
     public String toString() {
-      if (__class__.strMethod.isPresent()) {
+      if (__class__ != null && __class__.strMethod.isPresent()) {
         return __class__.strMethod.get().apply(this);
       } else {
-        return "<%s object at 0x%x>".formatted(__class__.name, System.identityHashCode(this));
+        return "<%s object at 0x%x>"
+            .formatted(
+                __class__ != null ? __class__.name : "<unknown>", System.identityHashCode(this));
       }
     }
   }
@@ -2146,13 +2344,27 @@ public class Script {
   public record ClassLevelMethod(boolean isClassmethod, Function function) {}
 
   public static class PyjClass extends PyjObject {
+    public sealed interface MemberLookup {
+      record ClassAttr(Object value) implements MemberLookup {}
+
+      record InstanceMethod(Function function, PyjClass owner) implements MemberLookup {}
+
+      record ClassMethod(Function function, PyjClass owner) implements MemberLookup {}
+
+      record StaticMethod(Function function, PyjClass owner) implements MemberLookup {}
+    }
+
     public final String name;
     public final Function ctor;
     public final boolean isFrozen;
+    public final boolean isSubclassable;
     public final Map<String, Function> instanceMethods;
     public final Map<String, ClassLevelMethod> classLevelMethods;
     public final Optional<java.util.function.Function<PyjObject, Integer>> hashMethod;
     public final Optional<java.util.function.Function<PyjObject, String>> strMethod;
+    public final Optional<DataclassInfo> dataclassInfo;
+    private List<PyjClass> bases;
+    private List<PyjClass> mro;
 
     static final PyjClass TYPE =
         new PyjClass(
@@ -2160,7 +2372,45 @@ public class Script {
             /* ctor= */ (Environment env, Object... params) -> {
               Function.expectNumParams(params, 1, "type");
               return typeOf(params[0]);
-            });
+            },
+            /* instanceMethods= */ Map.of(
+                "mro",
+                (Environment env, Object... params) -> {
+                  Function.expectNumParams(params, 1, "type.mro");
+                  if (!(params[0] instanceof PyjClass cls)) {
+                    throw new IllegalArgumentException(
+                        "descriptor 'mro' for 'type' objects doesn't apply to '%s'"
+                            .formatted(getSimpleTypeName(params[0])));
+                  }
+                  return new PyjList(new ArrayList<>(cls.mro()));
+                }));
+
+    static final PyjClass OBJECT_TYPE =
+        new PyjClass(
+            "object",
+            /* ctor= */ (Environment env, Object... params) -> {
+              Function.expectNumParams(params, 0, "object");
+              return new PyjObject(PyjClass.OBJECT_TYPE);
+            },
+            /* isFrozen= */ false,
+            /* isSubclassable= */ true,
+            /* bases= */ List.of(),
+            /* mroTail= */ List.of(),
+            /* instanceMethods= */ Map.of(
+                "__init__",
+                (Environment env, Object... params) -> {
+                  Function.expectNumParams(params, 1, "object.__init__");
+                  return null;
+                }),
+            /* classLevelMethods= */ Map.of(),
+            /* hashMethod= */ Optional.empty(),
+            /* strMethod= */ Optional.empty(),
+            /* dataclassInfo= */ Optional.empty());
+
+    static {
+      TYPE.bases = List.of(OBJECT_TYPE);
+      TYPE.mro = List.of(TYPE, OBJECT_TYPE);
+    }
 
     static Object typeOf(Object value) {
       if (value instanceof JavaClass classId) {
@@ -2190,29 +2440,133 @@ public class Script {
             });
 
     public PyjClass(String name, Function ctor) {
-      this(name, ctor, false, Map.of(), Map.of(), Optional.empty(), Optional.empty());
+      this(name, ctor, Map.of());
     }
 
     public PyjClass(String name, Function ctor, Map<String, Function> instanceMethods) {
-      this(name, ctor, false, instanceMethods, Map.of(), Optional.empty(), Optional.empty());
+      this(
+          name,
+          ctor,
+          /* isFrozen= */ false,
+          /* isSubclassable= */ false,
+          /* bases= */ OBJECT_TYPE == null ? List.of() : List.of(OBJECT_TYPE),
+          /* mroTail= */ OBJECT_TYPE == null ? List.of() : List.of(OBJECT_TYPE),
+          instanceMethods,
+          /* classLevelMethods= */ Map.of(),
+          /* hashMethod= */ Optional.empty(),
+          /* strMethod= */ Optional.empty(),
+          /* dataclassInfo= */ Optional.empty());
     }
 
     public PyjClass(
         String name,
         Function ctor,
         boolean isFrozen,
+        boolean isSubclassable,
+        List<PyjClass> bases,
+        List<PyjClass> mroTail,
         Map<String, Function> instanceMethods,
         Map<String, ClassLevelMethod> classLevelMethods,
         Optional<java.util.function.Function<PyjObject, Integer>> hashMethod,
-        Optional<java.util.function.Function<PyjObject, String>> strMethod) {
+        Optional<java.util.function.Function<PyjObject, String>> strMethod,
+        Optional<DataclassInfo> dataclassInfo) {
       super(TYPE);
       this.name = name;
       this.ctor = ctor;
       this.isFrozen = isFrozen;
+      this.isSubclassable = isSubclassable;
+      this.bases = List.copyOf(bases);
+      var fullMro = new ArrayList<PyjClass>(mroTail.size() + 1);
+      fullMro.add(this);
+      fullMro.addAll(mroTail);
+      this.mro = List.copyOf(fullMro);
       this.instanceMethods = instanceMethods;
       this.classLevelMethods = classLevelMethods;
       this.hashMethod = hashMethod;
       this.strMethod = strMethod;
+      this.dataclassInfo = dataclassInfo;
+    }
+
+    static List<PyjClass> mergeMro(List<PyjClass> bases) {
+      var seqs = new ArrayList<List<PyjClass>>(bases.size() + 1);
+      for (var base : bases) {
+        seqs.add(new ArrayList<>(base.mro));
+      }
+      seqs.add(new ArrayList<>(bases));
+      seqs.removeIf(List::isEmpty);
+
+      var result = new ArrayList<PyjClass>();
+      while (!seqs.isEmpty()) {
+        PyjClass candidate = null;
+        for (var seq : seqs) {
+          PyjClass head = seq.get(0);
+          boolean inTail = false;
+          for (var other : seqs) {
+            for (int i = 1; i < other.size(); ++i) {
+              if (other.get(i) == head) {
+                inTail = true;
+                break;
+              }
+            }
+            if (inTail) {
+              break;
+            }
+          }
+          if (!inTail) {
+            candidate = head;
+            break;
+          }
+        }
+        if (candidate == null) {
+          String baseNames = bases.stream().map(b -> b.name).collect(joining(", "));
+          throw new IllegalArgumentException(
+              "Cannot create a consistent method resolution order (MRO) for bases " + baseNames);
+        }
+        result.add(candidate);
+        for (var seq : seqs) {
+          if (!seq.isEmpty() && seq.get(0) == candidate) {
+            seq.remove(0);
+          }
+        }
+        seqs.removeIf(List::isEmpty);
+      }
+      return List.copyOf(result);
+    }
+
+    public List<PyjClass> bases() {
+      return bases;
+    }
+
+    public List<PyjClass> mro() {
+      return mro;
+    }
+
+    public boolean isSubclassOf(PyjClass other) {
+      return mro.contains(other);
+    }
+
+    public MemberLookup lookupMember(String memberName) {
+      return lookupMember(memberName, 0);
+    }
+
+    public MemberLookup lookupMember(String memberName, int startIndex) {
+      for (int i = startIndex; i < mro.size(); ++i) {
+        PyjClass cls = mro.get(i);
+        if (cls.__dict__.__contains__(memberName)) {
+          return new MemberLookup.ClassAttr(cls.__dict__.__getitem__(memberName));
+        }
+        var classMethod = cls.classLevelMethods.get(memberName);
+        if (classMethod != null) {
+          return classMethod.isClassmethod()
+              ? new MemberLookup.ClassMethod(classMethod.function(), cls)
+              : new MemberLookup.StaticMethod(classMethod.function(), cls);
+        }
+        var instanceMethod = cls.instanceMethods.get(memberName);
+        if (instanceMethod != null) {
+          return new MemberLookup.InstanceMethod(instanceMethod, cls);
+        }
+      }
+      return null;
     }
 
     @Override
@@ -2222,24 +2576,148 @@ public class Script {
 
     @Override
     public Object callMethod(Environment env, String methodName, Object... params) {
-      var method = classLevelMethods.get(methodName);
-      if (method == null) {
-        return UNDEFINED_RESULT;
+      var member = lookupMember(methodName);
+      if (member != null) {
+        if (member instanceof MemberLookup.ClassAttr(var value)) {
+          if (value instanceof Function function) {
+            return function.call(env, params);
+          }
+          throw new IllegalArgumentException(
+              "'%s' object is not callable".formatted(getSimpleTypeName(value)));
+        } else if (member instanceof MemberLookup.ClassMethod(var fn, var unusedOwner)) {
+          Object[] methodParams = new Object[params.length + 1];
+          methodParams[0] = this;
+          System.arraycopy(params, 0, methodParams, 1, params.length);
+          return fn.call(env, methodParams);
+        } else if (member instanceof MemberLookup.StaticMethod(var fn, var unusedOwner)) {
+          return fn.call(env, params);
+        } else if (member instanceof MemberLookup.InstanceMethod(var fn, var unusedOwner)) {
+          return fn.call(env, params);
+        }
       }
-      final Object[] methodParams;
-      if (method.isClassmethod()) {
-        methodParams = new Object[params.length + 1];
+
+      var typeMember = PyjClass.TYPE.lookupMember(methodName);
+      if (typeMember instanceof MemberLookup.InstanceMethod(var fn, var unusedOwner)) {
+        Object[] methodParams = new Object[params.length + 1];
         methodParams[0] = this;
         System.arraycopy(params, 0, methodParams, 1, params.length);
-      } else {
-        methodParams = params;
+        return fn.call(env, methodParams);
       }
-      return method.function().call(env, methodParams);
+
+      return UNDEFINED_RESULT;
     }
 
     @Override
     public String toString() {
       return "<class '%s'>".formatted(name);
+    }
+  }
+
+  public static class PyjSuper extends PyjObject {
+    public final PyjClass thisClass;
+    public final PyjClass selfClass;
+    public final PyjObject selfInstance;
+    public final int startIndex;
+
+    static final PyjClass TYPE =
+        new PyjClass(
+            "super",
+            /* ctor= */ (IncrementalFunction)
+                (Context context, Object[] params) -> {
+                  final PyjClass thisClass;
+                  final Object target;
+                  if (params.length == 0) {
+                    if (context.superThisClass == null
+                        || context.superSelfContext == null
+                        || context.superSelfIndex == null) {
+                      throw new IllegalArgumentException("super(): no arguments");
+                    }
+                    thisClass = context.superThisClass.get();
+                    target = context.superSelfContext.getLocalVarByIndex(context.superSelfIndex);
+                  } else if (params.length == 2) {
+                    if (!(params[0] instanceof PyjClass cls)) {
+                      throw new IllegalArgumentException(
+                          "super() argument 1 must be a type, not '%s'"
+                              .formatted(getSimpleTypeName(params[0])));
+                    }
+                    thisClass = cls;
+                    target = params[1];
+                  } else {
+                    throw new IllegalArgumentException(
+                        "super() takes 0 or 2 arguments (%d given)".formatted(params.length));
+                  }
+                  context.pushData(new PyjSuper(thisClass, target));
+                  ++context.ip;
+                  return context;
+                });
+
+    public PyjSuper(PyjClass thisClass, Object target) {
+      super(TYPE);
+      this.thisClass = thisClass;
+      if (target instanceof PyjClass targetClass) {
+        if (!targetClass.isSubclassOf(thisClass)) {
+          throw new IllegalArgumentException(
+              "super(type, obj): obj (%s) is not a subtype of type (%s)"
+                  .formatted(targetClass.name, thisClass.name));
+        }
+        this.selfClass = targetClass;
+        this.selfInstance = null;
+      } else if (target instanceof PyjObject targetObj) {
+        if (!targetObj.__class__.isSubclassOf(thisClass)) {
+          throw new IllegalArgumentException(
+              "super(type, obj): obj (%s) is not an instance of type (%s)"
+                  .formatted(targetObj.__class__.name, thisClass.name));
+        }
+        this.selfClass = targetObj.__class__;
+        this.selfInstance = targetObj;
+      } else {
+        throw new IllegalArgumentException(
+            "super(type, obj): obj (%s) must be an instance or subtype of type (%s)"
+                .formatted(getSimpleTypeName(target), thisClass.name));
+      }
+      this.startIndex = selfClass.mro().indexOf(thisClass) + 1;
+    }
+
+    public PyjClass.MemberLookup lookupMember(String name) {
+      return selfClass.lookupMember(name, startIndex);
+    }
+
+    @Override
+    public Object callMethod(Environment env, String methodName, Object... params) {
+      var member = lookupMember(methodName);
+      if (member == null) {
+        return UNDEFINED_RESULT;
+      }
+      if (member instanceof PyjClass.MemberLookup.ClassAttr(var value)) {
+        if (value instanceof Function fn) {
+          return fn.call(env, params);
+        }
+        throw new IllegalArgumentException(
+            "'%s' object is not callable".formatted(getSimpleTypeName(value)));
+      } else if (member instanceof PyjClass.MemberLookup.InstanceMethod(var fn, var unusedOwner)) {
+        if (selfInstance != null) {
+          Object[] methodParams = new Object[params.length + 1];
+          methodParams[0] = selfInstance;
+          System.arraycopy(params, 0, methodParams, 1, params.length);
+          return fn.call(env, methodParams);
+        } else {
+          return fn.call(env, params);
+        }
+      } else if (member instanceof PyjClass.MemberLookup.ClassMethod(var fn, var unusedOwner)) {
+        Object[] methodParams = new Object[params.length + 1];
+        methodParams[0] = selfClass;
+        System.arraycopy(params, 0, methodParams, 1, params.length);
+        return fn.call(env, methodParams);
+      } else if (member instanceof PyjClass.MemberLookup.StaticMethod(var fn, var unusedOwner)) {
+        return fn.call(env, params);
+      }
+      return UNDEFINED_RESULT;
+    }
+
+    @Override
+    public String toString() {
+      return "<super: <class '%s'>, <%s>>"
+          .formatted(thisClass.name, selfInstance != null ? selfInstance : selfClass.name);
     }
   }
 
@@ -2373,7 +2851,7 @@ public class Script {
         Object exceptionSpec, Object exception, boolean allowTuple) {
       if (exceptionSpec instanceof PyjClass declaredType
           && exception instanceof PyjObject thrownObject
-          && thrownObject.__class__ == declaredType) {
+          && thrownObject.__class__.isSubclassOf(declaredType)) {
         return true;
       }
       if (exceptionSpec instanceof JavaClass javaClassId
@@ -2558,8 +3036,12 @@ public class Script {
     }
 
     public static boolean assignField(Object lhsObject, String fieldName, Object rhsValue) {
+      if (lhsObject instanceof PyjSuper) {
+        throw new IllegalArgumentException(
+            "'super' object has no writable attribute '%s'".formatted(fieldName));
+      }
       if (lhsObject instanceof PyjObject pyObject) {
-        if (pyObject.__class__.isFrozen) {
+        if (pyObject.__class__ != null && pyObject.__class__.isFrozen) {
           throw new FrozenInstanceError(
               "cannot assign to field '%s' of type '%s'"
                   .formatted(fieldName, pyObject.__class__.name));
@@ -2682,13 +3164,35 @@ public class Script {
 
     public static void augmentField(Object lhsObject, String fieldName, Op op, Object rhsValue) {
       if (lhsObject instanceof PyjObject pyjObject) {
-        if (pyjObject.__class__.isFrozen) {
+        if (pyjObject.__class__ != null && pyjObject.__class__.isFrozen) {
           throw new FrozenInstanceError(
               "cannot assign to field '%s' of type '%s'"
                   .formatted(fieldName, pyjObject.__class__.name));
         }
-        var oldValue = pyjObject.__dict__.__getitem__(fieldName);
-        pyjObject.__dict__.__setitem__(fieldName, op.apply(oldValue, rhsValue));
+        final Object oldValue;
+        if (pyjObject instanceof PyjClass pyjClass) {
+          var member = pyjClass.lookupMember(fieldName);
+          if (member instanceof PyjClass.MemberLookup.ClassAttr(var value)) {
+            oldValue = value;
+          } else {
+            throw new NoSuchElementException(
+                "Type %s has no field named `%s`".formatted(pyjClass.name, fieldName));
+          }
+        } else if (pyjObject.__dict__.__contains__(fieldName)) {
+          oldValue = pyjObject.__dict__.__getitem__(fieldName);
+        } else if (pyjObject.__class__ != null
+            && pyjObject.__class__.lookupMember(fieldName)
+                instanceof PyjClass.MemberLookup.ClassAttr(var value)) {
+          oldValue = value;
+        } else {
+          throw new NoSuchElementException(
+              "Type %s has no field named `%s`"
+                  .formatted(
+                      pyjObject.__class__ != null ? pyjObject.__class__.name : "<unknown>",
+                      fieldName));
+        }
+        var newValue = op.apply(oldValue, rhsValue);
+        pyjObject.__dict__.__setitem__(fieldName, newValue == null ? oldValue : newValue);
         return;
       }
       throw new IllegalArgumentException(
@@ -3944,6 +4448,7 @@ public class Script {
     public ListComprehension {
       ForBlock.validateTarget(target);
     }
+
     @Override
     public String toString() {
       var out = new StringBuilder("[");
@@ -5057,21 +5562,18 @@ public class Script {
     @Override
     public Object call(Environment env, Object... params) {
       expectNumParams(params, 2);
-      Object object = params[0];
-      if (params[1] instanceof PyjTuple tuple) {
-        for (var type : tuple) {
-          if (isInstance(object, type)) {
+      return isInstance(params[0], params[1]);
+    }
+
+    private static boolean isInstance(Object object, Object type) {
+      if (type instanceof PyjTuple tuple) {
+        for (var element : tuple) {
+          if (isInstance(object, element)) {
             return true;
           }
         }
         return false;
-      } else {
-        return isInstance(object, params[1]);
-      }
-    }
-
-    private static boolean isInstance(Object object, Object type) {
-      if (type instanceof Class<?> clazz) {
+      } else if (type instanceof Class<?> clazz) {
         return clazz.isInstance(object);
       } else if (type instanceof JavaClass javaClass) {
         if (javaClass.type() == PyjInt.class) {
@@ -5080,14 +5582,69 @@ public class Script {
           return javaClass.type().isInstance(object);
         }
       } else if (type instanceof PyjClass pyjClass) {
-        if (object == null) {
-          return pyjClass == PyjClass.NONE_TYPE;
+        if (pyjClass == PyjClass.OBJECT_TYPE) {
+          return true;
+        } else if (object == null) {
+          return PyjClass.NONE_TYPE.isSubclassOf(pyjClass);
+        } else if (object == PyjClass.TYPE) {
+          return PyjClass.TYPE.isSubclassOf(pyjClass);
         } else {
-          return object instanceof PyjObject pyjObject && pyjObject.__class__ == pyjClass;
+          return object instanceof PyjObject pyjObject
+              && pyjObject.__class__ != null
+              && pyjObject.__class__.isSubclassOf(pyjClass);
         }
       }
       throw new IllegalArgumentException(
           "isinstance() arg 2 must be a type or tuple of types but got '%s'"
+              .formatted(type == null ? "None" : type.getClass()));
+    }
+  }
+
+  public static class IssubclassFunction implements Function {
+    public static final IssubclassFunction INSTANCE = new IssubclassFunction();
+
+    @Override
+    public Object call(Environment env, Object... params) {
+      expectNumParams(params, 2);
+      Object cls = params[0];
+      if (!(cls instanceof PyjClass || cls instanceof JavaClass || cls instanceof Class<?>)) {
+        throw new IllegalArgumentException(
+            "issubclass() arg 1 must be a class but got '%s'"
+                .formatted(cls == null ? "None" : cls.getClass()));
+      }
+      return isSubclass(cls, params[1]);
+    }
+
+    private static boolean isSubclass(Object cls, Object type) {
+      if (type instanceof PyjTuple tuple) {
+        for (var element : tuple) {
+          if (isSubclass(cls, element)) {
+            return true;
+          }
+        }
+        return false;
+      } else if (type instanceof PyjClass targetPyjClass) {
+        if (targetPyjClass == PyjClass.OBJECT_TYPE) {
+          return true;
+        }
+        return cls instanceof PyjClass subPyjClass && subPyjClass.isSubclassOf(targetPyjClass);
+      } else if (type instanceof JavaClass targetJavaClass) {
+        Class<?> subClass =
+            cls instanceof JavaClass jc ? jc.type() : (cls instanceof Class<?> c ? c : null);
+        if (subClass == null) {
+          return false;
+        }
+        if (targetJavaClass.type() == PyjInt.class) {
+          return subClass == PyjInt.class || subClass == Integer.class || subClass == Long.class;
+        }
+        return targetJavaClass.type().isAssignableFrom(subClass);
+      } else if (type instanceof Class<?> targetClass) {
+        Class<?> subClass =
+            cls instanceof JavaClass jc ? jc.type() : (cls instanceof Class<?> c ? c : null);
+        return subClass != null && targetClass.isAssignableFrom(subClass);
+      }
+      throw new IllegalArgumentException(
+          "issubclass() arg 2 must be a class or tuple of classes but got '%s'"
               .formatted(type == null ? "None" : type.getClass()));
     }
   }
@@ -6369,17 +6926,87 @@ public class Script {
   public record FieldAccess(Expression object, Identifier field, SymbolCache symbolCache)
       implements Expression {
     public Object getField(Object objectValue) {
+      if (objectValue instanceof PyjSuper pyjSuper) {
+        String fieldName = field.name();
+        if (fieldName.equals("__class__")) {
+          return PyjSuper.TYPE;
+        } else if (fieldName.equals("__thisclass__")) {
+          return pyjSuper.thisClass;
+        } else if (fieldName.equals("__self__")) {
+          return pyjSuper.selfInstance != null ? pyjSuper.selfInstance : pyjSuper.selfClass;
+        } else if (fieldName.equals("__self_class__")) {
+          return pyjSuper.selfClass;
+        }
+        var member = pyjSuper.lookupMember(fieldName);
+        if (member instanceof PyjClass.MemberLookup.ClassAttr(var value)) {
+          return value;
+        } else if (member
+            instanceof PyjClass.MemberLookup.InstanceMethod(var fn, var unusedOwner)) {
+          return pyjSuper.selfInstance != null
+              ? new BoundMethod(pyjSuper, fieldName, symbolCache, object)
+              : fn;
+        } else if (member instanceof PyjClass.MemberLookup.ClassMethod) {
+          return new BoundMethod(pyjSuper, fieldName, symbolCache, object);
+        } else if (member instanceof PyjClass.MemberLookup.StaticMethod(var fn, var unusedOwner)) {
+          return fn;
+        } else {
+          throw new NoSuchElementException(
+              "'super' object has no attribute '%s'".formatted(fieldName));
+        }
+      }
+
+      if (objectValue instanceof PyjClass pyjClass) {
+        String fieldName = field.name();
+        if (fieldName.equals("__class__")) {
+          return PyjClass.TYPE;
+        } else if (fieldName.equals("__dict__")) {
+          return pyjClass.__dict__;
+        } else if (fieldName.equals("__name__")) {
+          return pyjClass.name;
+        } else if (fieldName.equals("__bases__")) {
+          return new PyjTuple(pyjClass.bases().toArray());
+        } else if (fieldName.equals("__base__")) {
+          return pyjClass.bases().isEmpty() ? null : pyjClass.bases().get(0);
+        } else if (fieldName.equals("__mro__")) {
+          return new PyjTuple(pyjClass.mro().toArray());
+        }
+        var member = pyjClass.lookupMember(fieldName);
+        if (member instanceof PyjClass.MemberLookup.ClassAttr(var value)) {
+          return value;
+        } else if (member instanceof PyjClass.MemberLookup.ClassMethod) {
+          return new BoundMethod(pyjClass, fieldName, symbolCache, object);
+        } else if (member instanceof PyjClass.MemberLookup.StaticMethod(var fn, var unusedOwner)) {
+          return fn;
+        } else if (member
+            instanceof PyjClass.MemberLookup.InstanceMethod(var fn, var unusedOwner)) {
+          return fn;
+        }
+        var typeMember = PyjClass.TYPE.lookupMember(fieldName);
+        if (typeMember instanceof PyjClass.MemberLookup.InstanceMethod) {
+          return new BoundMethod(pyjClass, fieldName, symbolCache, object);
+        }
+        throw new NoSuchElementException(
+            "Type %s has no field or method named `%s`".formatted(pyjClass.name, field));
+      }
+
       if (objectValue instanceof PyjObject pyObject) {
-        if (field.name().equals("__class__")) {
+        String fieldName = field.name();
+        if (fieldName.equals("__class__")) {
           return pyObject.__class__;
-        } else if (field.name().equals("__dict__")) {
+        } else if (fieldName.equals("__dict__")) {
           return pyObject.__dict__;
-        } else if (pyObject.__dict__.__contains__(field.name())) {
-          return pyObject.__dict__.__getitem__(field.name());
-        } else if (pyObject.__class__.__dict__.__contains__(field.name())) {
-          return pyObject.__class__.__dict__.__getitem__(field.name());
-        } else if (pyObject.__class__.instanceMethods.containsKey(field.name())) {
-          return new BoundMethod(pyObject, field.name(), symbolCache, object);
+        } else if (pyObject.__dict__.__contains__(fieldName)) {
+          return pyObject.__dict__.__getitem__(fieldName);
+        }
+        var member = pyObject.__class__.lookupMember(fieldName);
+        if (member instanceof PyjClass.MemberLookup.ClassAttr(var value)) {
+          return value;
+        } else if (member instanceof PyjClass.MemberLookup.InstanceMethod) {
+          return new BoundMethod(pyObject, fieldName, symbolCache, object);
+        } else if (member instanceof PyjClass.MemberLookup.ClassMethod) {
+          return new BoundMethod(pyObject.__class__, fieldName, symbolCache, object);
+        } else if (member instanceof PyjClass.MemberLookup.StaticMethod(var fn, var unusedOwner)) {
+          return fn;
         } else {
           throw new NoSuchElementException(
               "Type %s has no field or method named `%s`"
@@ -6589,6 +7216,7 @@ public class Script {
           new Builtin("globals", GlobalsFunction.INSTANCE),
           new Builtin("hex", HexFunction.INSTANCE),
           new Builtin("isinstance", IsinstanceFunction.INSTANCE),
+          new Builtin("issubclass", IssubclassFunction.INSTANCE),
           new Builtin("int", JavaClass.of(PyjInt.class)),
           new Builtin("iter", IterFunction.INSTANCE),
           new Builtin("len", LenFunction.INSTANCE),
@@ -6596,6 +7224,7 @@ public class Script {
           new Builtin("max", MaxFunction.INSTANCE),
           new Builtin("min", MinFunction.INSTANCE),
           new Builtin("next", NextFunction.INSTANCE),
+          new Builtin("object", PyjClass.OBJECT_TYPE),
           new Builtin("ord", OrdFunction.INSTANCE),
           new Builtin("print", PrintFunction.INSTANCE),
           new Builtin("range", RangeFunction.INSTANCE),
@@ -6603,6 +7232,7 @@ public class Script {
           new Builtin("set", PyjSet.TYPE),
           new Builtin("str", JavaClass.of(String.class)),
           new Builtin("sum", SumFunction.INSTANCE),
+          new Builtin("super", PyjSuper.TYPE),
           new Builtin("tuple", PyjTuple.TYPE),
           new Builtin("type", PyjClass.TYPE),
         };
@@ -6729,6 +7359,9 @@ public class Script {
     private final Deque<PendingUnwind> unwindStack = new ArrayDeque<>();
     private Object ctorResult; // Non-null if this is a ctor.
     private boolean isGenerator = false;
+    PyjClassContainer superThisClass; // Non-null inside a method (for zero-arg super()).
+    Context superSelfContext; // Context holding the first arg (self/cls) for zero-arg super().
+    Integer superSelfIndex; // Variable index of first arg in superSelfContext.
 
     protected GlobalContext globals;
 
@@ -6812,6 +7445,9 @@ public class Script {
           enclosingContext.classMethodName,
           code,
           /* isGenerator= */ false);
+      this.superThisClass = enclosingContext.superThisClass;
+      this.superSelfContext = enclosingContext.superSelfContext;
+      this.superSelfIndex = enclosingContext.superSelfIndex;
     }
 
     private Context(

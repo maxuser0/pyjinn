@@ -15,7 +15,6 @@ import java.util.Set;
 import java.util.function.Consumer;
 import org.pyjinn.interpreter.Instruction.JumpPlaceholder;
 import org.pyjinn.interpreter.Script.*;
-import org.pyjinn.interpreter.Script.ClassDef.DataclassCtorFactory;
 
 class Compiler {
   /**
@@ -675,24 +674,31 @@ class Compiler {
   }
 
   private void compileClassDef(ClassDef classDef, Code code) {
-    // Fields are pushed onto the data stack, so process them in reverse order so they can be popped
-    // later in natural (forward) order.
-    if (classDef.getDataclassDecorator().isEmpty()
-        || classDef.methodDefs().stream()
-            .noneMatch(methodDef -> methodDef.identifier().name().equals("__init__"))) {
-      for (var field : classDef.fields().reversed()) {
-        field.defaultValue().ifPresent(f -> compileExpression(f, code));
-      }
+    if (classDef.bases().isEmpty() && classDef.shouldGenerateDataclassCtor()) {
+      classDef.validateStandaloneDataclassFields();
     }
 
-    // Method arg defaults are pushed onto the data stack, so process them in reverse order so they
-    // can be popped later in natural (forward) order.
-    for (var methodDef : classDef.methodDefs().reversed()) {
-      for (var d : methodDef.defaults().reversed()) {
+    // Evaluate base class expressions first (left to right), then class field defaults, then
+    // method arg defaults. ClassDef.create pops them in reverse order.
+    for (var base : classDef.bases()) {
+      compileExpression(base, code);
+    }
+
+    for (var field : classDef.fields()) {
+      field.defaultValue().ifPresent(f -> compileExpression(f, code));
+    }
+
+    for (var methodDef : classDef.methodDefs()) {
+      for (var d : methodDef.defaults()) {
         compileExpression(d, code);
       }
-      for (var d : methodDef.keywordDefaults().reversed()) {
-        compileExpression(d, code);
+      for (var d : methodDef.keywordDefaults()) {
+        if (d == null) {
+          code.addInstruction(
+              lineno, new Instruction.PushData(Script.FunctionDef.NO_KEYWORD_DEFAULT));
+        } else {
+          compileExpression(d, code);
+        }
       }
     }
 
@@ -700,16 +706,10 @@ class Compiler {
     // compiled class in their natural (forward) order.
     var compiledMethods = classDef.methodDefs().stream().map(this::compileFunction).toList();
 
-    var dataclassCtorFactory =
-        classDef.shouldGenerateDataclassCtor()
-            ? Optional.of(classDef.getDataclassCtorFactory())
-            : Optional.<DataclassCtorFactory>empty();
-
     code.addInstruction(
         lineno,
         new Instruction.DefineClass(
-            new Instruction.CompiledClass(classDef, compiledMethods, dataclassCtorFactory),
-            this::compileFunction));
+            new Instruction.CompiledClass(classDef, compiledMethods), this::compileFunction));
   }
 
   private void compileDataclassDefaultInit(DataclassDefaultInit dataclassInit, Code code) {

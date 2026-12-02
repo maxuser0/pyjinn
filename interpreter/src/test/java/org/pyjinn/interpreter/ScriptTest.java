@@ -3482,6 +3482,974 @@ public class ScriptTest {
                 """));
   }
 
+  @Test
+  public void singleInheritanceAndPolymorphism() throws Exception {
+    execute(
+        """
+        class Animal:
+          def __init__(self, name):
+            self.name = name
+
+          def sound(self):
+            return "..."
+
+          def describe(self):
+            return f"{self.name}: {self.sound()}"
+
+        class Dog(Animal):
+          def sound(self):
+            return "woof"
+
+        class Puppy(Dog):
+          def is_young(self):
+            return True
+
+        a = Animal("Blob")
+        d = Dog("Rex")
+        p = Puppy("Pip")
+
+        a_desc = a.describe()
+        d_desc = d.describe()
+        p_desc = p.describe()
+        p_young = p.is_young()
+        d_type_is_dog = type(d) is Dog
+        p_type_is_puppy = type(p) is Puppy
+        """);
+
+    assertEquals("Blob: ...", getVariable("a_desc"));
+    assertEquals("Rex: woof", getVariable("d_desc"));
+    assertEquals("Pip: woof", getVariable("p_desc"));
+    assertEquals(true, getVariable("p_young"));
+    assertEquals(true, getVariable("d_type_is_dog"));
+    assertEquals(true, getVariable("p_type_is_puppy"));
+  }
+
+  @Test
+  public void classMetadataAndObjectBase() throws Exception {
+    execute(
+        """
+        class A:
+          pass
+
+        class B():
+          pass
+
+        class C(object):
+          pass
+
+        class D(A):
+          pass
+
+        o = object()
+        a_name = A.__name__
+        a_bases = A.__bases__ == (object,)
+        b_bases = B.__bases__ == (object,)
+        c_bases = C.__bases__ == (object,)
+        d_bases = D.__bases__ == (A,)
+        d_base = D.__base__ is A
+        d_mro = D.__mro__ == (D, A, object)
+        d_mro_list = D.mro() == [D, A, object]
+        type_mro_call = type.mro(D) == [D, A, object]
+        obj_bases = object.__bases__ == ()
+        obj_base_none = object.__base__ is None
+        obj_mro = object.__mro__ == (object,)
+        type_bases = type.__bases__ == (object,)
+        type_mro = type.__mro__ == (type, object)
+        type_class = type.__class__ is type
+        obj_is_obj = isinstance(o, object)
+        """);
+
+    assertEquals("A", getVariable("a_name"));
+    assertEquals(true, getVariable("a_bases"));
+    assertEquals(true, getVariable("b_bases"));
+    assertEquals(true, getVariable("c_bases"));
+    assertEquals(true, getVariable("d_bases"));
+    assertEquals(true, getVariable("d_base"));
+    assertEquals(true, getVariable("d_mro"));
+    assertEquals(true, getVariable("d_mro_list"));
+    assertEquals(true, getVariable("type_mro_call"));
+    assertEquals(true, getVariable("obj_bases"));
+    assertEquals(true, getVariable("obj_base_none"));
+    assertEquals(true, getVariable("obj_mro"));
+    assertEquals(true, getVariable("type_bases"));
+    assertEquals(true, getVariable("type_mro"));
+    assertEquals(true, getVariable("type_class"));
+    assertEquals(true, getVariable("obj_is_obj"));
+  }
+
+  @Test
+  public void classAttributeInheritanceAndDynamicMutation() throws Exception {
+    execute(
+        """
+        class Item:
+          def __init__(self, v):
+            self.v = v
+
+        class SubItem(Item):
+          def __init__(self, v):
+            super().__init__(v * 10)
+
+        class Base:
+          x = 1
+          y = 2
+          count = 10
+          item_cls = Item
+
+          def make(self, v):
+            return self.item_cls(v)
+
+          def overridable(self):
+            return "method"
+
+        class Sub(Base):
+          y = None
+          item_cls = SubItem
+          overridable = 99
+
+        sub = Sub()
+        before_sub_x = Sub.x
+        before_inst_x = sub.x
+        sub_y_is_none = Sub.y is None and sub.y is None
+        overridden_by_attr = sub.overridable
+
+        # Dynamic mutation on Base is reflected on Sub and its instances.
+        Base.x = 100
+        after_base_mut_sub_x = Sub.x
+        after_base_mut_inst_x = sub.x
+
+        # Augmented assignment on instance shadows without mutating Base.
+        sub.count += 5
+        inst_count = sub.count
+        base_count_after_inst = Base.count
+
+        # Augmented assignment on subclass shadows without mutating Base.
+        Sub.count += 20
+        sub_class_count = Sub.count
+        base_count_after_sub = Base.count
+
+        # Class attribute holding a callable/class overridden by subclass.
+        made_base = Base().make(3)
+        made_sub = sub.make(3)
+        made_base_val = made_base.v
+        made_sub_val = made_sub.v
+        made_sub_type = type(made_sub) is SubItem
+        """);
+
+    assertEquals(1, getVariable("before_sub_x"));
+    assertEquals(1, getVariable("before_inst_x"));
+    assertEquals(true, getVariable("sub_y_is_none"));
+    assertEquals(99, getVariable("overridden_by_attr"));
+    assertEquals(100, getVariable("after_base_mut_sub_x"));
+    assertEquals(100, getVariable("after_base_mut_inst_x"));
+    assertEquals(15, getVariable("inst_count"));
+    assertEquals(10, getVariable("base_count_after_inst"));
+    assertEquals(30, getVariable("sub_class_count"));
+    assertEquals(10, getVariable("base_count_after_sub"));
+    assertEquals(3, getVariable("made_base_val"));
+    assertEquals(30, getVariable("made_sub_val"));
+    assertEquals(true, getVariable("made_sub_type"));
+  }
+
+  @Test
+  public void unboundBaseMethodCallsAndJavaInterop() throws Exception {
+    execute(
+        """
+        class Base:
+          def __init__(self, x):
+            self.x = x
+
+          def compute(self, n):
+            return self.x + n
+
+        class Sub(Base):
+          def __init__(self, x, y):
+            Base.__init__(self, x)
+            self.y = y
+
+          def compute(self, n):
+            return Base.compute(self, n) * self.y
+
+        s = Sub(4, 3)
+        res = s.compute(2)
+        fn = Base.compute
+        unbound_res = fn(s, 5)
+
+        # Bound inherited method passed to Java stream functional interface.
+        class Multiplier:
+          def __init__(self, factor):
+            self.factor = factor
+
+          def apply(self, x):
+            return x * self.factor
+
+        class Tripler(Multiplier):
+          def __init__(self):
+            super().__init__(3)
+
+        t = Tripler()
+        mapped = JavaList([1, 2, 3]).stream().map(t.apply).toList()
+
+        # Subclass constructor passed to Java stream functional interface.
+        class Box:
+          def __init__(self, v):
+            self.v = v
+
+        class TaggedBox(Box):
+          tag = "tagged"
+
+        boxes = JavaList([10, 20]).stream().map(TaggedBox).toList()
+        box0_is_tagged = isinstance(boxes[0], TaggedBox) and boxes[0].v == 10 and boxes[0].tag == "tagged"
+        box1_is_tagged = isinstance(boxes[1], TaggedBox) and boxes[1].v == 20
+        """);
+
+    assertEquals(18, getVariable("res"));
+    assertEquals(9, getVariable("unbound_res"));
+    assertEquals(List.of(3, 6, 9), getVariable("mapped"));
+    assertEquals(true, getVariable("box0_is_tagged"));
+    assertEquals(true, getVariable("box1_is_tagged"));
+  }
+
+  @Test
+  public void superZeroArgAndTwoArgMultiLevel() throws Exception {
+    execute(
+        """
+        class Base:
+          tag = "base"
+
+          def __init__(self, x):
+            super().__init__()
+            self.x = x
+
+          def greet(self, prefix, suffix="!"):
+            return f"{prefix}:{self.x}{suffix}"
+
+        class Mid(Base):
+          tag = "mid"
+
+          def __init__(self, x, y):
+            super().__init__(x)
+            self.y = y
+
+          def greet(self, prefix, suffix="!"):
+            return super().greet(prefix, suffix=suffix) + f"+{self.y}"
+
+          def base_tag(self):
+            return super().tag
+
+          def list_comp_super(self):
+            return [super().greet(p) for p in ["a", "b"]]
+
+        class Leaf(Mid):
+          tag = "leaf"
+
+          def __init__(self, x, y, z):
+            super().__init__(x, y)
+            self.z = z
+
+          def greet(self, prefix, suffix="!"):
+            fn = super().greet
+            return fn(prefix, suffix=suffix) + f"+{self.z}"
+
+          def skip_mid(self):
+            s = super(Mid, self)
+            return (
+                s.greet("hi"),
+                s.__thisclass__ is Mid,
+                s.__self__ is self,
+                s.__self_class__ is Leaf,
+                isinstance(s, super),
+            )
+
+        leaf = Leaf(1, 2, 3)
+        full_greet = leaf.greet("hello", suffix="?")
+        mid_tag_parent = leaf.base_tag()
+        comp_res = leaf.list_comp_super()
+        skip_res = leaf.skip_mid()
+        """);
+
+    assertEquals("hello:1?+2+3", getVariable("full_greet"));
+    assertEquals("base", getVariable("mid_tag_parent"));
+    assertEquals(
+        List.of("a:1!", "b:1!"), getVariable(Script.PyjList.class, "comp_res").getJavaList());
+    assertEquals(Script.PyjTuple.of("hi:1!", true, true, true, true), getVariable("skip_res"));
+  }
+
+  @Test
+  public void multipleInheritanceDiamondAndC3Mro() throws Exception {
+    execute(
+        """
+        class A:
+          def __init__(self, log):
+            log.append("A")
+            super().__init__()
+
+          def chain(self):
+            return ["A"]
+
+        class B(A):
+          def __init__(self, log):
+            log.append("B")
+            super().__init__(log)
+
+          def chain(self):
+            return ["B"] + super().chain()
+
+        class C(A):
+          def __init__(self, log):
+            log.append("C")
+            super().__init__(log)
+
+          def chain(self):
+            return ["C"] + super().chain()
+
+        class D(B, C):
+          def __init__(self, log):
+            log.append("D")
+            super().__init__(log)
+
+          def chain(self):
+            return ["D"] + super().chain()
+
+        log = []
+        d = D(log)
+        mro_ok = D.__mro__ == (D, B, C, A, object)
+        bases_ok = D.__bases__ == (B, C)
+        chain_res = d.chain()
+
+        # Classic complex C3 hierarchy:
+        # O -> {F, E, D2}, C2(D2, F), B2(D2, E), Z(B2, C2)
+        class O: pass
+        class F(O): pass
+        class E(O): pass
+        class D2(O): pass
+        class C2(D2, F): pass
+        class B2(D2, E): pass
+        class Z(B2, C2): pass
+        complex_mro_ok = Z.__mro__ == (Z, B2, C2, D2, E, F, O, object)
+        """);
+
+    assertEquals(
+        List.of("D", "B", "C", "A"), getVariable(Script.PyjList.class, "log").getJavaList());
+    assertEquals(true, getVariable("mro_ok"));
+    assertEquals(true, getVariable("bases_ok"));
+    assertEquals(
+        List.of("D", "B", "C", "A"), getVariable(Script.PyjList.class, "chain_res").getJavaList());
+    assertEquals(true, getVariable("complex_mro_ok"));
+  }
+
+  @Test
+  public void dynamicBasesStarredBasesAndLocalSubclasses() throws Exception {
+    execute(
+        """
+        order = []
+
+        class Base1:
+          def f1(self):
+            return 1
+
+        class Base2:
+          def f2(self):
+            return 2
+
+        def pick_base():
+          order.append("base")
+          return Base1
+
+        def pick_field():
+          order.append("field")
+          return 42
+
+        class DynamicSub(pick_base()):
+          val = pick_field()
+
+        bases_tuple = (Base1, Base2)
+        class StarredSub(*bases_tuple):
+          pass
+
+        s = StarredSub()
+        starred_ok = s.f1() == 1 and s.f2() == 2 and StarredSub.__bases__ == (Base1, Base2)
+
+        def make_sub(base_cls, delta):
+          class LocalSub(base_cls):
+            def f1(self):
+              return super().f1() + delta
+          return LocalSub
+
+        L1 = make_sub(Base1, 10)
+        L2 = make_sub(Base1, 20)
+        l1_val = L1().f1()
+        l2_val = L2().f1()
+        l1_val_again = L1().f1()
+        """);
+
+    assertEquals(
+        List.of("base", "field"), getVariable(Script.PyjList.class, "order").getJavaList());
+    assertEquals(true, getVariable("starred_ok"));
+    assertEquals(11, getVariable("l1_val"));
+    assertEquals(21, getVariable("l2_val"));
+    assertEquals(11, getVariable("l1_val_again"));
+  }
+
+  @Test
+  public void classmethodAndStaticmethodInheritance() throws Exception {
+    execute(
+        """
+        class Base:
+          kind = "base"
+
+          @classmethod
+          def describe(cls):
+            return cls.kind
+
+          @staticmethod
+          def helper(x):
+            return x + 1
+
+          def normal(self):
+            return "base_normal"
+
+        class Sub(Base):
+          kind = "sub"
+
+          @classmethod
+          def describe(cls):
+            return "Sub:" + super().describe()
+
+          @staticmethod
+          def helper(x):
+            return super(Sub, Sub).helper(x) * 2
+
+        class GrandSub(Sub):
+          kind = "grand"
+
+          @classmethod
+          def normal(cls):
+            return "grand_cm:" + cls.kind
+
+        class StaticOverride(Base):
+          @staticmethod
+          def normal():
+            return "static_normal"
+
+        base_cm = Base.describe()
+        sub_cm = Sub.describe()
+        sub_inst_cm = Sub().describe()
+        grand_cm = GrandSub.describe()
+        grand_inst_cm = GrandSub().describe()
+
+        bound_cm = GrandSub().describe
+        bound_cm_res = bound_cm()
+        cls_bound_cm = GrandSub.describe
+        cls_bound_cm_res = cls_bound_cm()
+
+        base_sm = Base.helper(3)
+        sub_sm = Sub.helper(3)
+        sub_inst_sm = Sub().helper(3)
+        grand_sm = GrandSub.helper(3)
+        fn_sm = Sub.helper
+        fn_sm_res = fn_sm(4)
+
+        override_with_cm = GrandSub().normal()
+        override_with_cm_cls = GrandSub.normal()
+        override_with_sm = StaticOverride().normal()
+        override_with_sm_cls = StaticOverride.normal()
+        """);
+
+    assertEquals("base", getVariable("base_cm"));
+    assertEquals("Sub:sub", getVariable("sub_cm"));
+    assertEquals("Sub:sub", getVariable("sub_inst_cm"));
+    assertEquals("Sub:grand", getVariable("grand_cm"));
+    assertEquals("Sub:grand", getVariable("grand_inst_cm"));
+    assertEquals("Sub:grand", getVariable("bound_cm_res"));
+    assertEquals("Sub:grand", getVariable("cls_bound_cm_res"));
+    assertEquals(4, getVariable("base_sm"));
+    assertEquals(8, getVariable("sub_sm"));
+    assertEquals(8, getVariable("sub_inst_sm"));
+    assertEquals(8, getVariable("grand_sm"));
+    assertEquals(10, getVariable("fn_sm_res"));
+    assertEquals("grand_cm:grand", getVariable("override_with_cm"));
+    assertEquals("grand_cm:grand", getVariable("override_with_cm_cls"));
+    assertEquals("static_normal", getVariable("override_with_sm"));
+    assertEquals("static_normal", getVariable("override_with_sm_cls"));
+  }
+
+  @Test
+  public void isinstanceAndIssubclassWithInheritance() throws Exception {
+    execute(
+        """
+        class A: pass
+        class B(A): pass
+        class C(A): pass
+        class D(B, C): pass
+        class Unrelated: pass
+
+        d = D()
+        inst_checks = [
+            isinstance(d, D),
+            isinstance(d, B),
+            isinstance(d, C),
+            isinstance(d, A),
+            isinstance(d, object),
+            isinstance(d, Unrelated),
+            isinstance(d, (Unrelated, (C,))),
+            isinstance(D, type),
+            isinstance(D, object),
+            isinstance(None, object),
+            isinstance(42, object),
+            isinstance([1, 2], object),
+            isinstance(type, type),
+            isinstance(type, object),
+        ]
+
+        ArrayList = JavaClass("java.util.ArrayList")
+        JavaListIface = JavaClass("java.util.List")
+        sub_checks = [
+            issubclass(D, D),
+            issubclass(D, B),
+            issubclass(D, C),
+            issubclass(D, A),
+            issubclass(D, object),
+            issubclass(D, Unrelated),
+            issubclass(A, D),
+            issubclass(D, (Unrelated, (A,))),
+            issubclass(object, object),
+            issubclass(type, object),
+            issubclass(object, type),
+            issubclass(list, object),
+            issubclass(dict, object),
+            issubclass(int, object),
+            issubclass(ArrayList, JavaListIface),
+            issubclass(JavaListIface, ArrayList),
+        ]
+        """);
+
+    assertEquals(
+        List.of(
+            true, true, true, true, true, false, true, true, true, true, true, true, true, true),
+        getVariable(Script.PyjList.class, "inst_checks").getJavaList());
+    assertEquals(
+        List.of(
+            true, true, true, true, true, false, false, true, true, true, false, true, true, true,
+            true, false),
+        getVariable(Script.PyjList.class, "sub_checks").getJavaList());
+  }
+
+  @Test
+  public void exceptionInheritanceInTryExcept() throws Exception {
+    execute(
+        """
+        class AppError:
+          def __init__(self, msg):
+            self.msg = msg
+
+        class IoError(AppError):
+          pass
+
+        class TimeoutError(IoError):
+          pass
+
+        class OtherError:
+          pass
+
+        caught_base = None
+        try:
+          raise TimeoutError("timed out")
+        except AppError as e:
+          caught_base = e.msg
+
+        caught_specific = None
+        try:
+          raise TimeoutError("specific")
+        except TimeoutError as e:
+          caught_specific = "timeout:" + e.msg
+        except AppError as e:
+          caught_specific = "app:" + e.msg
+
+        caught_tuple = None
+        try:
+          raise IoError("disk")
+        except (OtherError, AppError) as e:
+          caught_tuple = e.msg
+        """);
+
+    assertEquals("timed out", getVariable("caught_base"));
+    assertEquals("timeout:specific", getVariable("caught_specific"));
+    assertEquals("disk", getVariable("caught_tuple"));
+  }
+
+  @Test
+  public void specialMethodsAndContextManagerInheritance() throws Exception {
+    execute(
+        """
+        class Box:
+          def __init__(self, items):
+            self.items = items
+
+          def __len__(self):
+            return len(self.items)
+
+          def __getitem__(self, i):
+            return self.items[i]
+
+          def __setitem__(self, i, v):
+            self.items[i] = v
+
+          def __contains__(self, x):
+            return x in self.items
+
+          def __add__(self, other):
+            return Box(self.items + other.items)
+
+          def __call__(self, i):
+            return self.items[i]
+
+        class NamedBox(Box):
+          def __init__(self, name, items):
+            super().__init__(items)
+            self.name = name
+
+        nb = NamedBox("nums", [10, 20, 30])
+        nb[1] = 25
+        length = len(nb)
+        item1 = nb[1]
+        has_25 = 25 in nb
+        called = nb(2)
+        added = nb + NamedBox("more", [40])
+        added_len = len(added)
+
+        events = []
+        class BaseCM:
+          def __enter__(self):
+            events.append("enter")
+            return self
+
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            events.append("base_exit")
+            return False
+
+        class SubCM(BaseCM):
+          def __exit__(self, exc_type, exc_val, exc_tb):
+            events.append("sub_exit")
+            return super().__exit__(exc_type, exc_val, exc_tb)
+
+        with SubCM() as cm:
+          events.append("body")
+          cm_is_sub = isinstance(cm, SubCM)
+        """);
+
+    assertEquals(3, getVariable("length"));
+    assertEquals(25, getVariable("item1"));
+    assertEquals(true, getVariable("has_25"));
+    assertEquals(30, getVariable("called"));
+    assertEquals(4, getVariable("added_len"));
+    assertEquals(
+        List.of("enter", "body", "sub_exit", "base_exit"),
+        getVariable(Script.PyjList.class, "events").getJavaList());
+    assertEquals(true, getVariable("cm_is_sub"));
+  }
+
+  @Test
+  public void generatorAndAsyncMethodInheritance() throws Exception {
+    execute(
+        """
+        class Base:
+          def gen(self):
+            yield 1
+            yield 2
+
+          async def compute(self, x):
+            return x + 1
+
+        class Sub(Base):
+          def gen(self):
+            for v in super().gen():
+              yield v * 10
+            yield 30
+
+          async def compute(self, x):
+            base_val = await super().compute(x)
+            return base_val * 2
+
+        gen_out = list(Sub().gen())
+
+        coro = Sub().compute(5)
+        async_out = None
+        try:
+          coro.send(None)
+        except StopIteration as stop:
+          async_out = stop.value
+        """);
+
+    assertEquals(List.of(10, 20, 30), getVariable(Script.PyjList.class, "gen_out").getJavaList());
+    assertEquals(12, getVariable("async_out"));
+  }
+
+  @Test
+  public void dataclassInheritance() throws Exception {
+    execute(
+        """
+        @dataclass
+        class Point2D:
+          x: int
+          y: int = 0
+
+          def norm_sq(self):
+            return self.x * self.x + self.y * self.y
+
+        @dataclass
+        class Point3D(Point2D):
+          z: int = 5
+
+          def norm_sq(self):
+            return super().norm_sq() + self.z * self.z
+
+        @dataclass
+        class Point2DOverride(Point2D):
+          y: int = 10
+
+        class PlainSub(Point2D):
+          def sum_coords(self):
+            return self.x + self.y
+
+        class CustomInitSub(Point2D):
+          def __init__(self, x, y, label):
+            super().__init__(x, y)
+            self.label = label
+
+        class PlainBase:
+          prefix = "item"
+          def tag(self):
+            return self.prefix + ":" + self.name
+
+        @dataclass
+        class DataFromPlain(PlainBase):
+          name: str
+
+        p3 = Point3D(3, 4)
+        p3_str = str(p3)
+        p3_norm = p3.norm_sq()
+        p3_kw = Point3D(x=1, z=2)
+        p3_kw_str = str(p3_kw)
+
+        po = Point2DOverride(7)
+        po_str = str(po)
+
+        ps = PlainSub(3, 4)
+        ps_sum = ps.sum_coords()
+        ps_type = type(ps) is PlainSub
+        ps_str = str(ps)
+
+        ci = CustomInitSub(2, 3, "hi")
+        ci_res = (ci.x, ci.y, ci.label, isinstance(ci, Point2D))
+
+        dfp = DataFromPlain("alpha")
+        dfp_tag = dfp.tag()
+
+        @dataclass(frozen=True)
+        class FrozenBase:
+          a: int
+
+        @dataclass(frozen=True)
+        class FrozenSub(FrozenBase):
+          b: str = "x"
+
+        f1 = FrozenSub(1, "y")
+        f2 = FrozenSub(1, "y")
+        f_eq = f1 == f2
+        f_str = str(f1)
+        """);
+
+    assertEquals("Point3D(x=3, y=4, z=5)", getVariable("p3_str"));
+    assertEquals(50, getVariable("p3_norm"));
+    assertEquals("Point3D(x=1, y=0, z=2)", getVariable("p3_kw_str"));
+    assertEquals("Point2DOverride(x=7, y=10)", getVariable("po_str"));
+    assertEquals(7, getVariable("ps_sum"));
+    assertEquals(true, getVariable("ps_type"));
+    assertEquals("PlainSub(x=3, y=4)", getVariable("ps_str"));
+    assertEquals(Script.PyjTuple.of(2, 3, "hi", true), getVariable("ci_res"));
+    assertEquals("item:alpha", getVariable("dfp_tag"));
+    assertEquals(true, getVariable("f_eq"));
+    assertEquals("FrozenSub(a=1, b=y)", getVariable("f_str"));
+
+    // Mutating frozen dataclass subclass raises FrozenInstanceError.
+    assertThrows(
+        Script.FrozenInstanceError.class,
+        () ->
+            execute(
+                """
+                @dataclass(frozen=True)
+                class FrozenBase:
+                  a: int
+
+                @dataclass(frozen=True)
+                class FrozenSub(FrozenBase):
+                  b: int = 2
+
+                fs = FrozenSub(1)
+                fs.b = 3
+                """));
+
+    // Non-default field following inherited default field raises IllegalArgumentException.
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            execute(
+                """
+                @dataclass
+                class Base:
+                  x: int = 1
+
+                @dataclass
+                class BadSub(Base):
+                  y: int
+                """));
+
+    // Frozen/non-frozen dataclass inheritance mismatch raises IllegalArgumentException.
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            execute(
+                """
+                @dataclass(frozen=True)
+                class FrozenBase:
+                  x: int
+
+                @dataclass
+                class MutableSub(FrozenBase):
+                  y: int
+                """));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            execute(
+                """
+                @dataclass
+                class MutableBase:
+                  x: int
+
+                @dataclass(frozen=True)
+                class FrozenSub(MutableBase):
+                  y: int
+                """));
+  }
+
+  @Test
+  public void inheritanceErrorCases() {
+    // Non-class base.
+    assertThrows(IllegalArgumentException.class, () -> execute("class Bad(123): pass"));
+    assertThrows(IllegalArgumentException.class, () -> execute("class Bad(None): pass"));
+
+    // Non-subclassable builtin or Java base.
+    assertThrows(IllegalArgumentException.class, () -> execute("class Bad(list): pass"));
+    assertThrows(IllegalArgumentException.class, () -> execute("class Bad(int): pass"));
+    assertThrows(IllegalArgumentException.class, () -> execute("class Bad(type(None)): pass"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> execute("class Bad(JavaClass('java.lang.String')): pass"));
+
+    // Duplicate base class.
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            execute(
+                """
+                class A: pass
+                class Bad(A, A): pass
+                """));
+
+    // Inconsistent MRO.
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            execute(
+                """
+                class A: pass
+                class B: pass
+                class X(A, B): pass
+                class Y(B, A): pass
+                class Z(X, Y): pass
+                """));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            execute(
+                """
+                class A: pass
+                class Bad(object, A): pass
+                """));
+
+    // Unsupported class keyword arguments.
+    assertThrows(
+        Script.ParseException.class,
+        () ->
+            execute(
+                """
+                class A: pass
+                class Bad(A, metaclass=type): pass
+                """));
+
+    // Invalid super() calls.
+    assertThrows(IllegalArgumentException.class, () -> execute("super()"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            execute(
+                """
+                def f():
+                  return super()
+                f()
+                """));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            execute(
+                """
+                class A:
+                  @staticmethod
+                  def f():
+                    return super()
+                A.f()
+                """));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            execute(
+                """
+                class A: pass
+                class B: pass
+                super(A, B())
+                """));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            execute(
+                """
+                class A: pass
+                class B(A):
+                  def bad(self):
+                    super().x = 1
+                B().bad()
+                """));
+
+    // Invalid issubclass() arguments.
+    assertThrows(IllegalArgumentException.class, () -> execute("issubclass(123, object)"));
+    assertThrows(IllegalArgumentException.class, () -> execute("issubclass(object, 123)"));
+
+    // Inherited __init__ returning non-None raises error.
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            execute(
+                """
+                class BadBase:
+                  def __init__(self):
+                    return 42
+                class Sub(BadBase):
+                  pass
+                Sub()
+                """));
+  }
+
   private Object getVariable(String variableName) {
     return getVariable(Object.class, variableName);
   }

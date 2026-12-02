@@ -2682,6 +2682,80 @@ class PyjinnParserTest {
     assertName("y", assign.get("targets").getAsJsonArray().get(0));
   }
 
+  @Test
+  void classDefWithBases() throws Exception {
+    var parserOutput =
+        parseTrees(
+            """
+            class Sub(Base1, mod.Base2, *extra):
+              pass
+            """);
+    var ast = parserOutput.jsonAst();
+
+    var classDef = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("ClassDef", classDef.get("type").getAsString());
+    assertEquals("Sub", classDef.get("name").getAsString());
+
+    var bases = classDef.get("bases").getAsJsonArray();
+    assertEquals(3, bases.size());
+    assertName("Base1", bases.get(0));
+
+    var attrBase = bases.get(1).getAsJsonObject();
+    assertEquals("Attribute", attrBase.get("type").getAsString());
+    assertName("mod", attrBase.get("value"));
+    assertEquals("Base2", attrBase.get("attr").getAsString());
+
+    var starredBase = bases.get(2).getAsJsonObject();
+    assertEquals("Starred", starredBase.get("type").getAsString());
+    assertName("extra", starredBase.get("value"));
+
+    var keywords = classDef.get("keywords").getAsJsonArray();
+    assertEquals(0, keywords.size());
+  }
+
+  @Test
+  void classDefEmptyBasesAndKeywords() throws Exception {
+    var parserOutput =
+        parseTrees(
+            """
+            class Empty():
+              pass
+            """);
+    var ast = parserOutput.jsonAst();
+
+    var classDef = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("ClassDef", classDef.get("type").getAsString());
+    assertEquals("Empty", classDef.get("name").getAsString());
+    assertEquals(0, classDef.get("bases").getAsJsonArray().size());
+    assertEquals(0, classDef.get("keywords").getAsJsonArray().size());
+  }
+
+  @Test
+  void classDefWithKeywords() throws Exception {
+    var parserOutput =
+        parseTrees(
+            """
+            class Sub(Base, metaclass=Meta):
+              pass
+            """);
+    var ast = parserOutput.jsonAst();
+
+    var classDef = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("ClassDef", classDef.get("type").getAsString());
+    assertEquals("Sub", classDef.get("name").getAsString());
+
+    var bases = classDef.get("bases").getAsJsonArray();
+    assertEquals(1, bases.size());
+    assertName("Base", bases.get(0));
+
+    var keywords = classDef.get("keywords").getAsJsonArray();
+    assertEquals(1, keywords.size());
+    var kw = keywords.get(0).getAsJsonObject();
+    assertEquals("keyword", kw.get("type").getAsString());
+    assertEquals("metaclass", kw.get("arg").getAsString());
+    assertName("Meta", kw.get("value"));
+  }
+
   private JsonElement getSingletonStatement(JsonElement astRoot) {
     var module = astRoot.getAsJsonObject();
     assertEquals("Module", module.get("type").getAsString());

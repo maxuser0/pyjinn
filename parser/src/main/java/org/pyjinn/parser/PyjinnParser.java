@@ -432,7 +432,14 @@ class PythonJsonVisitor extends PythonParserBaseVisitor<JsonElement> {
   public JsonElement visitClass_def_raw(PythonParser.Class_def_rawContext ctx) {
     var node = createNode(ctx, "ClassDef");
     node.addProperty("name", ctx.NAME().getText());
-    // TODO(maxuser): Support "bases".
+    if (ctx.arguments() != null) {
+      var argsNode = visitArguments(ctx.arguments());
+      node.add("bases", argsNode.getAsJsonArray("args"));
+      node.add("keywords", argsNode.getAsJsonArray("keywords"));
+    } else {
+      node.add("bases", new JsonArray());
+      node.add("keywords", new JsonArray());
+    }
     node.add("body", visitBlock(ctx.block()));
     return node;
   }
