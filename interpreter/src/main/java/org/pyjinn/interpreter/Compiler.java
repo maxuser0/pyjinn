@@ -168,8 +168,6 @@ class Compiler {
       compileFunctionDef(function, code);
     } else if (statement instanceof ClassDef classDef) {
       compileClassDef(classDef, code);
-    } else if (statement instanceof DataclassDefaultInit dataclassInit) {
-      compileDataclassDefaultInit(dataclassInit, code);
     } else if (statement instanceof Continue continueStatement) {
       compileContinueStatement(continueStatement, code);
     } else if (statement instanceof Break breakStatement) {
@@ -708,13 +706,7 @@ class Compiler {
 
     code.addInstruction(
         lineno,
-        new Instruction.DefineClass(
-            new Instruction.CompiledClass(classDef, compiledMethods), this::compileFunction));
-  }
-
-  private void compileDataclassDefaultInit(DataclassDefaultInit dataclassInit, Code code) {
-    code.addInstruction(lineno, new Instruction.DataclassDefaultInit(dataclassInit));
-    code.addInstruction(lineno, new Instruction.FunctionReturn());
+        new Instruction.DefineClass(new Instruction.CompiledClass(classDef, compiledMethods)));
   }
 
   private Code compileFunction(FunctionDef function) {

@@ -1349,6 +1349,7 @@ public class Script {
       Code code,
       PyjClassContainer
           definingClass, // Non-null for methods defined in a class body (for super()).
+      Integer superSelfIndex, // Precomputed index of first arg in code (for zero-arg super()).
       AtomicInteger zombieCounter)
       implements Function {
     public BoundFunction(
@@ -1364,6 +1365,7 @@ public class Script {
           keywordDefaults,
           code,
           /* definingClass= */ null,
+          /* superSelfIndex= */ null,
           new AtomicInteger());
     }
 
@@ -1381,6 +1383,9 @@ public class Script {
           keywordDefaults,
           code,
           definingClass,
+          definingClass != null && !function.args().isEmpty()
+              ? code.variableNameToIndex.apply(function.args().get(0).identifier().name())
+              : null,
           new AtomicInteger());
     }
 
@@ -1581,11 +1586,10 @@ public class Script {
             "%s() missing %d required argument(s): %s"
                 .formatted(functionDef.identifier.name(), unassignedArgs.size(), unassignedArgs));
       }
-      if (definingClass != null && !args.isEmpty()) {
+      if (definingClass != null && superSelfIndex != null) {
         localContext.superThisClass = definingClass;
         localContext.superSelfContext = localContext;
-        localContext.superSelfIndex =
-            localContext.code.variableNameToIndex.apply(args.get(0).identifier().name());
+        localContext.superSelfIndex = superSelfIndex;
       } else if ("<listcomp>".equals(functionDef.identifier().name())) {
         localContext.superThisClass = enclosingContext.superThisClass;
         localContext.superSelfContext = enclosingContext.superSelfContext;
@@ -1767,17 +1771,144 @@ public class Script {
 
   public record DataclassInfo(List<ResolvedDataclassField> fields, boolean isFrozen) {}
 
-  public record DataclassDefaultInit(List<String> fieldNames, int lineno) implements Statement {
-    public void init(Context context) {
-      var self = (PyjObject) context.variables.get(0);
-      for (int i = 0; i < fieldNames.size(); ++i) {
-        self.__dict__.__setitem__(fieldNames.get(i), context.variables.get(i + 1));
+  public static final class DataclassInitFunction implements Function {
+    private final String className;
+    private final String[] fieldNames;
+    private final Object[] defaultValues;
+    private final int requiredCount;
+    private final Map<String, Integer> fieldIndex;
+
+    public DataclassInitFunction(String className, List<ResolvedDataclassField> fields) {
+      this.className = className;
+      int n = fields.size();
+      this.fieldNames = new String[n];
+      this.fieldIndex = new HashMap<>(n * 2);
+      int req = 0;
+      var defaults = new ArrayList<Object>();
+      for (int i = 0; i < n; ++i) {
+        var f = fields.get(i);
+        fieldNames[i] = f.name();
+        fieldIndex.put(f.name(), i);
+        if (f.hasDefault()) {
+          defaults.add(f.defaultValue());
+        } else {
+          if (!defaults.isEmpty()) {
+            throw new IllegalArgumentException(
+                "non-default argument '%s' follows default argument".formatted(f.name()));
+          }
+          ++req;
+        }
       }
+      this.requiredCount = req;
+      this.defaultValues = defaults.toArray();
     }
 
     @Override
-    public int lineno() {
-      return lineno;
+    public Object call(Environment env, Object... params) {
+      if (params.length == 0 || !(params[0] instanceof PyjObject self)) {
+        throw new IllegalArgumentException(
+            "%s.__init__() requires a '%s' instance as first argument"
+                .formatted(className, className));
+      }
+      initInstance(self, params, /* offset= */ 1, params.length - 1);
+      return null;
+    }
+
+    void initInstance(PyjObject self, List<Object> paramValues) {
+      int count = paramValues.size();
+      if (count == 0) {
+        if (requiredCount > 0) {
+          throwMissingArgs(0, null);
+        }
+        for (int i = 0; i < fieldNames.length; ++i) {
+          self.__dict__.__setitem__(fieldNames[i], defaultValues[i]);
+        }
+        return;
+      }
+      Object last = paramValues.get(count - 1);
+      if (!(last instanceof KeywordArgs)) {
+        if (count > fieldNames.length) {
+          throw new IllegalArgumentException(
+              "Too many positional args passed to __init__(); expected %d but got %d"
+                  .formatted(fieldNames.length + 1, count + 1));
+        }
+        if (count < requiredCount) {
+          throwMissingArgs(count, null);
+        }
+        for (int i = 0; i < count; ++i) {
+          self.__dict__.__setitem__(fieldNames[i], paramValues.get(i));
+        }
+        for (int i = count; i < fieldNames.length; ++i) {
+          self.__dict__.__setitem__(fieldNames[i], defaultValues[i - requiredCount]);
+        }
+        return;
+      }
+      initInstance(self, paramValues.toArray(), /* offset= */ 0, count);
+    }
+
+    private void initInstance(PyjObject self, Object[] params, int offset, int count) {
+      KeywordArgs kwargs =
+          (count > 0 && params[offset + count - 1] instanceof KeywordArgs k) ? k : null;
+      int numPositional = kwargs != null ? count - 1 : count;
+      if (numPositional > fieldNames.length) {
+        throw new IllegalArgumentException(
+            "Too many positional args passed to __init__(); expected %d but got %d"
+                .formatted(fieldNames.length + 1, numPositional + 1));
+      }
+      if (kwargs == null) {
+        if (numPositional < requiredCount) {
+          throwMissingArgs(numPositional, null);
+        }
+        for (int i = 0; i < numPositional; ++i) {
+          self.__dict__.__setitem__(fieldNames[i], params[offset + i]);
+        }
+        for (int i = numPositional; i < fieldNames.length; ++i) {
+          self.__dict__.__setitem__(fieldNames[i], defaultValues[i - requiredCount]);
+        }
+        return;
+      }
+
+      boolean[] assigned = new boolean[fieldNames.length];
+      for (int i = 0; i < numPositional; ++i) {
+        assigned[i] = true;
+        self.__dict__.__setitem__(fieldNames[i], params[offset + i]);
+      }
+      for (var entry : kwargs.entrySet()) {
+        String name = entry.getKey();
+        Integer idx = fieldIndex.get(name);
+        if (idx == null) {
+          throw new IllegalArgumentException(
+              "__init__() got an unexpected keyword argument '%s'".formatted(name));
+        }
+        if (assigned[idx]) {
+          throw new IllegalArgumentException(
+              "__init__() got multiple values for argument '%s'".formatted(name));
+        }
+        assigned[idx] = true;
+        self.__dict__.__setitem__(name, entry.getValue());
+      }
+      for (int i = requiredCount; i < fieldNames.length; ++i) {
+        if (!assigned[i]) {
+          assigned[i] = true;
+          self.__dict__.__setitem__(fieldNames[i], defaultValues[i - requiredCount]);
+        }
+      }
+      for (int i = 0; i < requiredCount; ++i) {
+        if (!assigned[i]) {
+          throwMissingArgs(numPositional, assigned);
+        }
+      }
+    }
+
+    private void throwMissingArgs(int numPositional, boolean[] assigned) {
+      var missing = new ArrayList<String>();
+      for (int i = 0; i < requiredCount; ++i) {
+        if (assigned == null ? i >= numPositional : !assigned[i]) {
+          missing.add(fieldNames[i]);
+        }
+      }
+      throw new IllegalArgumentException(
+          "__init__() missing %d required argument(s): %s".formatted(missing.size(), missing));
     }
   }
 
@@ -1838,42 +1969,6 @@ public class Script {
       }
     }
 
-    private FunctionDef buildDataclassInitFunctionDef(List<ResolvedDataclassField> allFields) {
-      var args = new ArrayList<FunctionArg>(allFields.size() + 1);
-      var argNames = new ArrayList<String>(allFields.size() + 1);
-      var argNameToIndex = new HashMap<String, Integer>();
-      args.add(new FunctionArg(new Identifier("$self")));
-      argNames.add("$self");
-      argNameToIndex.put("$self", 0);
-
-      for (int i = 0; i < allFields.size(); ++i) {
-        var name = allFields.get(i).name();
-        args.add(new FunctionArg(new Identifier(name)));
-        argNames.add(name);
-        argNameToIndex.put(name, i + 1);
-      }
-
-      var fieldNames = allFields.stream().map(ResolvedDataclassField::name).toList();
-      return new FunctionDef(
-          lineno,
-          identifier.name(),
-          new Identifier("__init__"),
-          /* decorators= */ List.of(),
-          args,
-          /* vararg= */ Optional.empty(),
-          /* kwarg= */ Optional.empty(),
-          /* defaults= */ List.of(),
-          /* keywordOnlyArgs= */ List.of(),
-          /* keywordDefaults= */ List.of(),
-          new DataclassDefaultInit(fieldNames, lineno),
-          /* globals= */ Set.of(),
-          /* nonlocals= */ Set.of(),
-          /* localVariableNameToIndex= */ argNameToIndex::get,
-          /* localVariableNames= */ argNames,
-          /* hasYieldExpression= */ false,
-          /* isAsync= */ false);
-    }
-
     private List<PyjClass> resolveBases(Object[] rawBases) {
       var expanded = new ArrayList<Object>();
       for (Object rawBase : rawBases) {
@@ -1920,11 +2015,7 @@ public class Script {
       return List.copyOf(resolvedBases);
     }
 
-    PyjClass create(
-        Context context,
-        PyjClassContainer type,
-        List<Code> compiledMethods,
-        java.util.function.Function<FunctionDef, Code> functionCompiler) {
+    PyjClass create(Context context, PyjClassContainer type, List<Code> compiledMethods) {
       // Pop method defaults in reverse order of how compileClassDef pushed them.
       var allMethodDefaults =
           new ArrayList<List<Object>>(Collections.nCopies(methodDefs.size(), null));
@@ -2031,26 +2122,7 @@ public class Script {
         List<String> allFieldNames = allFields.stream().map(ResolvedDataclassField::name).toList();
 
         if (!instanceMethods.containsKey("__init__")) {
-          var defaultValues = new ArrayList<Object>();
-          for (var field : allFields) {
-            if (field.hasDefault()) {
-              defaultValues.add(field.defaultValue());
-            } else if (!defaultValues.isEmpty()) {
-              throw new IllegalArgumentException(
-                  "non-default argument '%s' follows default argument".formatted(field.name()));
-            }
-          }
-          var initDef = buildDataclassInitFunctionDef(allFields);
-          var initCode = functionCompiler.apply(initDef);
-          instanceMethods.put(
-              "__init__",
-              new BoundFunction(
-                  initDef,
-                  context,
-                  defaultValues,
-                  /* keywordDefaults= */ List.of(),
-                  initCode,
-                  type));
+          instanceMethods.put("__init__", new DataclassInitFunction(identifier.name(), allFields));
         }
 
         isFrozen = thisFrozen;
@@ -2212,7 +2284,7 @@ public class Script {
         return UNDEFINED_RESULT;
       }
 
-      if (__dict__.__contains__(methodName)) {
+      if (!__dict__.isEmpty() && __dict__.__contains__(methodName)) {
         var field = __dict__.__getitem__(methodName);
         if (field instanceof Function function) {
           return function.call(env, params);
@@ -2221,7 +2293,11 @@ public class Script {
             "'%s' object is not callable".formatted(getSimpleTypeName(field)));
       }
 
-      if (__class__ == null) {
+      if (__class__ == null
+          || (!__class__.hasNonObjectMethods
+              && __class__.mro().size() <= 2
+              && __class__.__dict__.isEmpty()
+              && !methodName.equals("__init__"))) {
         return UNDEFINED_RESULT;
       }
 
@@ -2365,6 +2441,16 @@ public class Script {
     public final Optional<DataclassInfo> dataclassInfo;
     private List<PyjClass> bases;
     private List<PyjClass> mro;
+    final boolean hasDunderMethods;
+    final boolean hasNonObjectMethods;
+    final Function resolvedInitMethod;
+    final boolean usesDefaultObjectInit;
+
+    private static final Function OBJECT_INIT_METHOD =
+        (Environment env, Object... params) -> {
+          Function.expectNumParams(params, 1, "object.__init__");
+          return null;
+        };
 
     static final PyjClass TYPE =
         new PyjClass(
@@ -2396,12 +2482,7 @@ public class Script {
             /* isSubclassable= */ true,
             /* bases= */ List.of(),
             /* mroTail= */ List.of(),
-            /* instanceMethods= */ Map.of(
-                "__init__",
-                (Environment env, Object... params) -> {
-                  Function.expectNumParams(params, 1, "object.__init__");
-                  return null;
-                }),
+            /* instanceMethods= */ Map.of("__init__", OBJECT_INIT_METHOD),
             /* classLevelMethods= */ Map.of(),
             /* hashMethod= */ Optional.empty(),
             /* strMethod= */ Optional.empty(),
@@ -2485,6 +2566,40 @@ public class Script {
       this.hashMethod = hashMethod;
       this.strMethod = strMethod;
       this.dataclassInfo = dataclassInfo;
+
+      boolean dunder = false;
+      boolean nonObjMethods = false;
+      Function initMethod = null;
+      boolean initBlockedByClassLevel = false;
+      for (var cls : mro) {
+        if (cls != OBJECT_TYPE) {
+          if (!cls.instanceMethods.isEmpty() || !cls.classLevelMethods.isEmpty()) {
+            nonObjMethods = true;
+          }
+          if (!dunder && !cls.instanceMethods.isEmpty()) {
+            for (var key : cls.instanceMethods.keySet()) {
+              if (key.startsWith("__") && !key.equals("__init__")) {
+                dunder = true;
+                break;
+              }
+            }
+          }
+        }
+        if (initMethod == null && !initBlockedByClassLevel) {
+          if (cls.classLevelMethods.containsKey("__init__")) {
+            initBlockedByClassLevel = true;
+          } else {
+            var fn = cls.instanceMethods.get("__init__");
+            if (fn != null) {
+              initMethod = fn;
+            }
+          }
+        }
+      }
+      this.hasDunderMethods = dunder;
+      this.hasNonObjectMethods = nonObjMethods;
+      this.resolvedInitMethod = initMethod;
+      this.usesDefaultObjectInit = initMethod == OBJECT_INIT_METHOD;
     }
 
     static List<PyjClass> mergeMro(List<PyjClass> bases) {
@@ -2542,7 +2657,44 @@ public class Script {
     }
 
     public boolean isSubclassOf(PyjClass other) {
-      return mro.contains(other);
+      return this == other || mro.contains(other);
+    }
+
+    boolean hasDictInitInMro() {
+      for (int i = 0; i < mro.size(); ++i) {
+        PyjClass cls = mro.get(i);
+        if (!cls.__dict__.isEmpty() && cls.__dict__.__contains__("__init__")) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    public Function lookupSpecialMethod(String methodName) {
+      if (!hasDunderMethods) {
+        return null;
+      }
+      // Exclude OBJECT_TYPE at the tail since it only defines __init__.
+      int limit = mro.size();
+      if (limit > 0 && mro.get(limit - 1) == OBJECT_TYPE) {
+        --limit;
+      }
+      for (int i = 0; i < limit; ++i) {
+        PyjClass cls = mro.get(i);
+        if (!cls.__dict__.isEmpty() && cls.__dict__.__contains__(methodName)) {
+          return null;
+        }
+        if (!cls.classLevelMethods.isEmpty() && cls.classLevelMethods.containsKey(methodName)) {
+          return null;
+        }
+        if (!cls.instanceMethods.isEmpty()) {
+          var method = cls.instanceMethods.get(methodName);
+          if (method != null) {
+            return method;
+          }
+        }
+      }
+      return null;
     }
 
     public MemberLookup lookupMember(String memberName) {
@@ -2552,18 +2704,22 @@ public class Script {
     public MemberLookup lookupMember(String memberName, int startIndex) {
       for (int i = startIndex; i < mro.size(); ++i) {
         PyjClass cls = mro.get(i);
-        if (cls.__dict__.__contains__(memberName)) {
+        if (!cls.__dict__.isEmpty() && cls.__dict__.__contains__(memberName)) {
           return new MemberLookup.ClassAttr(cls.__dict__.__getitem__(memberName));
         }
-        var classMethod = cls.classLevelMethods.get(memberName);
-        if (classMethod != null) {
-          return classMethod.isClassmethod()
-              ? new MemberLookup.ClassMethod(classMethod.function(), cls)
-              : new MemberLookup.StaticMethod(classMethod.function(), cls);
+        if (!cls.classLevelMethods.isEmpty()) {
+          var classMethod = cls.classLevelMethods.get(memberName);
+          if (classMethod != null) {
+            return classMethod.isClassmethod()
+                ? new MemberLookup.ClassMethod(classMethod.function(), cls)
+                : new MemberLookup.StaticMethod(classMethod.function(), cls);
+          }
         }
-        var instanceMethod = cls.instanceMethods.get(memberName);
-        if (instanceMethod != null) {
-          return new MemberLookup.InstanceMethod(instanceMethod, cls);
+        if (!cls.instanceMethods.isEmpty()) {
+          var instanceMethod = cls.instanceMethods.get(memberName);
+          if (instanceMethod != null) {
+            return new MemberLookup.InstanceMethod(instanceMethod, cls);
+          }
         }
       }
       return null;
@@ -5406,6 +5562,10 @@ public class Script {
       return map.containsKey(key);
     }
 
+    public boolean isEmpty() {
+      return map.isEmpty();
+    }
+
     @Override
     public void __delitem__(Object key) {
       map.remove(key);
@@ -6995,7 +7155,7 @@ public class Script {
           return pyObject.__class__;
         } else if (fieldName.equals("__dict__")) {
           return pyObject.__dict__;
-        } else if (pyObject.__dict__.__contains__(fieldName)) {
+        } else if (!pyObject.__dict__.isEmpty() && pyObject.__dict__.__contains__(fieldName)) {
           return pyObject.__dict__.__getitem__(fieldName);
         }
         var member = pyObject.__class__.lookupMember(fieldName);
