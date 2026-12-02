@@ -84,12 +84,18 @@ sealed interface Instruction {
   }
 
   record FunctionCall(String filename, int lineno, int numArgs) implements Instruction {
+    static final Object[] EMPTY_PARAMS = new Object[0];
+
     @Override
     public Context execute(Context context) {
-      Object[] params = new Object[numArgs];
-      for (int i = 0; i < numArgs; ++i) {
-        Object value = context.popData();
-        params[i] = value;
+      Object[] params;
+      if (numArgs == 0) {
+        params = EMPTY_PARAMS;
+      } else {
+        params = new Object[numArgs];
+        for (int i = 0; i < numArgs; ++i) {
+          params[i] = context.popData();
+        }
       }
       var function = context.popData();
       return call(filename, lineno, context, function, params);
@@ -106,11 +112,10 @@ sealed interface Instruction {
 
     private static Context call(
         String filename, int lineno, Context context, Object caller, Object[] params) {
-      List<Object> paramValues = resolveParams(params);
+      Object[] paramValues = resolveParams(params);
       if (caller instanceof Class<?> type) {
         Function function;
-        if ((function = InterfaceProxy.getFunctionPassedToInterface(type, paramValues.toArray()))
-            != null) {
+        if ((function = InterfaceProxy.getFunctionPassedToInterface(type, paramValues)) != null) {
           context.pushData(
               InterfaceProxy.promoteFunctionToJavaInterface(context.env(), type, function));
           ++context.ip;
@@ -120,36 +125,33 @@ sealed interface Instruction {
 
       // Translate len(x) to x.__len__().
       // TODO(maxuser): Implement LenFunction as IncrementalFunction to avoid this special case.
-      if (caller == LenFunction.INSTANCE && paramValues.size() == 1) {
-        var function = getMethod(paramValues.get(0), "__len__");
+      if (caller == LenFunction.INSTANCE && paramValues.length == 1) {
+        var function = getMethod(paramValues[0], "__len__");
         if (function != null) {
-          return executeCompiledFunction(
-              filename, lineno, context, function, paramValues.toArray());
+          return executeCompiledFunction(filename, lineno, context, function, paramValues);
         }
       }
 
       // Special handling for next(generator).
       // TODO(maxuser): Implement NextFunction as IncrementalFunction to avoid this special case.
       if (caller == NextFunction.INSTANCE
-          && paramValues.size() == 1
-          && paramValues.get(0) instanceof Generator generator) {
+          && paramValues.length == 1
+          && paramValues[0] instanceof Generator generator) {
         return generator.startNext(context, filename, lineno);
       }
 
       return invokeCallable(filename, lineno, context, caller, paramValues);
     }
 
-    private static Object[] prependArg(Object first, List<Object> rest) {
-      Object[] result = new Object[rest.size() + 1];
+    private static Object[] prependArg(Object first, Object[] rest) {
+      Object[] result = new Object[rest.length + 1];
       result[0] = first;
-      for (int i = 0; i < rest.size(); ++i) {
-        result[i + 1] = rest.get(i);
-      }
+      System.arraycopy(rest, 0, result, 1, rest.length);
       return result;
     }
 
     private static Context invokeCallable(
-        String filename, int lineno, Context context, Object target, List<Object> paramValues) {
+        String filename, int lineno, Context context, Object target, Object[] paramValues) {
       // Translate x(...) to x.__call__(...).
       var callMethod = getSpecialMethod(target, "__call__");
       if (callMethod != null) {
@@ -162,8 +164,8 @@ sealed interface Instruction {
         if (pyjClass.ctor instanceof UserClassCtor) {
           if (!pyjClass.hasDictInitInMro()) {
             if (pyjClass.usesDefaultObjectInit) {
-              if (!paramValues.isEmpty()) {
-                Function.expectNumParams(paramValues.toArray(), 0, pyjClass.name + ".__init__");
+              if (paramValues.length != 0) {
+                Function.expectNumParams(paramValues, 0, pyjClass.name + ".__init__");
               }
               context.pushData(new PyjObject(pyjClass));
               ++context.ip;
@@ -192,7 +194,7 @@ sealed interface Instruction {
           var self = new PyjObject(pyjClass);
           var initMember = pyjClass.lookupMember("__init__");
           if (initMember == null) {
-            Function.expectNumParams(paramValues.toArray(), 0, pyjClass.name + ".__init__");
+            Function.expectNumParams(paramValues, 0, pyjClass.name + ".__init__");
             context.pushData(self);
             ++context.ip;
             return context;
@@ -226,7 +228,7 @@ sealed interface Instruction {
             context.enterFunction(filename, lineno);
             Object result =
                 UserClassCtor.invokeInitMember(
-                    context.env(), pyjClass, self, initMember, paramValues.toArray());
+                    context.env(), pyjClass, self, initMember, paramValues);
             if (result != null) {
               throw new IllegalArgumentException(
                   "%s.__init__() should return None, not '%s'"
@@ -239,7 +241,7 @@ sealed interface Instruction {
             context.leaveFunction();
           }
         }
-        return invokeFunction(filename, lineno, context, pyjClass.ctor, paramValues.toArray());
+        return invokeFunction(filename, lineno, context, pyjClass.ctor, paramValues);
       }
 
       // Specialize handling of BoundMethod so instructions can be interrupted.
@@ -258,14 +260,14 @@ sealed interface Instruction {
               return invokeFunction(
                   filename, lineno, context, fn, prependArg(pyjSuper.selfInstance, paramValues));
             } else {
-              return invokeFunction(filename, lineno, context, fn, paramValues.toArray());
+              return invokeFunction(filename, lineno, context, fn, paramValues);
             }
           } else if (member instanceof PyjClass.MemberLookup.ClassMethod(var fn, var unusedOwner)) {
             return invokeFunction(
                 filename, lineno, context, fn, prependArg(pyjSuper.selfClass, paramValues));
           } else if (member
               instanceof PyjClass.MemberLookup.StaticMethod(var fn, var unusedOwner)) {
-            return invokeFunction(filename, lineno, context, fn, paramValues.toArray());
+            return invokeFunction(filename, lineno, context, fn, paramValues);
           }
         } else if (binding.object() instanceof PyjClass pyjClass) {
           var member = pyjClass.lookupMember(binding.methodName());
@@ -278,10 +280,10 @@ sealed interface Instruction {
                   filename, lineno, context, fn, prependArg(pyjClass, paramValues));
             } else if (member
                 instanceof PyjClass.MemberLookup.StaticMethod(var fn, var unusedOwner)) {
-              return invokeFunction(filename, lineno, context, fn, paramValues.toArray());
+              return invokeFunction(filename, lineno, context, fn, paramValues);
             } else if (member
                 instanceof PyjClass.MemberLookup.InstanceMethod(var fn, var unusedOwner)) {
-              return invokeFunction(filename, lineno, context, fn, paramValues.toArray());
+              return invokeFunction(filename, lineno, context, fn, paramValues);
             }
           }
           var typeMember = PyjClass.TYPE.lookupMember(binding.methodName());
@@ -316,7 +318,7 @@ sealed interface Instruction {
                     filename, lineno, context, fn, prependArg(objClass, paramValues));
               } else if (member
                   instanceof PyjClass.MemberLookup.StaticMethod(var fn, var unusedOwner)) {
-                return invokeFunction(filename, lineno, context, fn, paramValues.toArray());
+                return invokeFunction(filename, lineno, context, fn, paramValues);
               }
             }
           }
@@ -325,16 +327,16 @@ sealed interface Instruction {
           // TODO(maxuser): Support Sendable.send() as an IncrementalFunction for the following:
           //   s = g.send
           //   s(99)
-          if (paramValues.size() != 1) {
+          if (paramValues.length != 1) {
             throw new IllegalArgumentException(
-                "send() method expects one argument but got " + paramValues.size());
+                "send() method expects one argument but got " + paramValues.length);
           }
-          return sendable.startSend(paramValues.get(0), context, filename, lineno);
+          return sendable.startSend(paramValues[0], context, filename, lineno);
         }
       }
 
       if (target instanceof Function function) {
-        return invokeFunction(filename, lineno, context, function, paramValues.toArray());
+        return invokeFunction(filename, lineno, context, function, paramValues);
       }
 
       throw new IllegalArgumentException(
@@ -376,8 +378,21 @@ sealed interface Instruction {
       }
     }
 
-    private static List<Object> resolveParams(Object[] params) {
-      List<Object> paramValues = new ArrayList<>();
+    private static Object[] resolveParams(Object[] params) {
+      if (params.length == 0) {
+        return EMPTY_PARAMS;
+      }
+      boolean needsResolution = false;
+      for (var param : params) {
+        if (param instanceof StarredValue || param instanceof KeywordArg) {
+          needsResolution = true;
+          break;
+        }
+      }
+      if (!needsResolution) {
+        return params;
+      }
+      List<Object> paramValues = new ArrayList<>(params.length);
       KeywordArgs kwargsMap = null;
       for (var param : params) {
         if (param instanceof StarredValue starred) {
@@ -425,7 +440,7 @@ sealed interface Instruction {
       if (kwargsMap != null && !kwargsMap.isEmpty()) {
         paramValues.add(kwargsMap);
       }
-      return paramValues;
+      return paramValues.toArray();
     }
 
     // TODO(maxuser): Convert uses of this method to executeCompiledFunction() with an accurate

@@ -1814,8 +1814,8 @@ public class Script {
       return null;
     }
 
-    void initInstance(PyjObject self, List<Object> paramValues) {
-      int count = paramValues.size();
+    void initInstance(PyjObject self, Object[] paramValues) {
+      int count = paramValues.length;
       if (count == 0) {
         if (requiredCount > 0) {
           throwMissingArgs(0, null);
@@ -1825,7 +1825,7 @@ public class Script {
         }
         return;
       }
-      Object last = paramValues.get(count - 1);
+      Object last = paramValues[count - 1];
       if (!(last instanceof KeywordArgs)) {
         if (count > fieldNames.length) {
           throw new IllegalArgumentException(
@@ -1836,14 +1836,14 @@ public class Script {
           throwMissingArgs(count, null);
         }
         for (int i = 0; i < count; ++i) {
-          self.__dict__.__setitem__(fieldNames[i], paramValues.get(i));
+          self.__dict__.__setitem__(fieldNames[i], paramValues[i]);
         }
         for (int i = count; i < fieldNames.length; ++i) {
           self.__dict__.__setitem__(fieldNames[i], defaultValues[i - requiredCount]);
         }
         return;
       }
-      initInstance(self, paramValues.toArray(), /* offset= */ 0, count);
+      initInstance(self, paramValues, /* offset= */ 0, count);
     }
 
     private void initInstance(PyjObject self, Object[] params, int offset, int count) {

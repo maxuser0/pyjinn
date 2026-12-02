@@ -112,7 +112,19 @@ public class SymbolCache {
     return methods.computeIfAbsent(key, mapping);
   }
 
+  private static final MemberAccessor MISSING_MEMBER =
+      object -> {
+        throw new IllegalStateException("Missing member");
+      };
+
   public MemberAccessor getMember(MemberKey key, Function<MemberKey, MemberAccessor> mapping) {
-    return classMembers.computeIfAbsent(key, mapping);
+    MemberAccessor accessor =
+        classMembers.computeIfAbsent(
+            key,
+            k -> {
+              MemberAccessor result = mapping.apply(k);
+              return result != null ? result : MISSING_MEMBER;
+            });
+    return accessor == MISSING_MEMBER ? null : accessor;
   }
 }
