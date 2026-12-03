@@ -884,6 +884,35 @@ public class PyjStringTest {
   }
 
   @Test
+  public void fstringFormatSpecs() throws Exception {
+    execute(
+        """
+        s = 'hi'
+        word = 'hello'
+        n = 42
+        neg = -42
+        big = 1000000
+        x = 3.14159
+        pct = 0.256
+        js = JavaString('hi')
+
+        f1 = f'{s:<5}|{s:>5}|{s:^5}|{s:*^6}'
+        f2 = f'{s:5}|{n:5}|{word:.3}|{big:,}|{n:05}'
+        f3 = f'{10:b}|{10:08b}|{10:#b}|{8:#o}|{255:#x}|{255:#X}|{65535:_x}'
+        f4 = f'{neg:0=8d}|{n:+08d}|{big:_d}|{65:c}'
+        f5 = f'{x:.2f}|{x:.2F}|{pct:.1%}|{n:.2f}|{1234.5:e}'
+        f6 = f'{js:>5}'
+        """);
+
+    assertEquals("hi   |   hi| hi  |**hi**", getVariable("f1"));
+    assertEquals("hi   |   42|hel|1,000,000|00042", getVariable("f2"));
+    assertEquals("1010|00001010|0b1010|0o10|0xff|0XFF|ffff", getVariable("f3"));
+    assertEquals("-0000042|+0000042|1_000_000|A", getVariable("f4"));
+    assertEquals("3.14|3.14|25.6%|42.00|1.234500e+03", getVariable("f5"));
+    assertEquals("   hi", getVariable("f6"));
+  }
+
+  @Test
   public void javaStringFallbackStillWorks() throws Exception {
     execute(
         """

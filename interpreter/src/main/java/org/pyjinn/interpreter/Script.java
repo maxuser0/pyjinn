@@ -5603,9 +5603,7 @@ public class Script {
       if (format.isEmpty()) {
         return PyjObjects.toString(value);
       } else {
-        // Prepend the Python format spec with "%" and interpret it as a Java format spec. This
-        // doesn't work for all format specs, but covers the most common ones.
-        return String.format("%" + format.get(), value);
+        return PyjString.applyFormatSpec(value, format.get());
       }
     }
   }

@@ -1587,7 +1587,8 @@ public final class PyjString {
     return true;
   }
 
-  private static String applyFormatSpec(Object value, String spec) {
+  static String applyFormatSpec(Object value, String spec) {
+    value = Script.TypeChecker.unwrapJavaString(value);
     if (spec.isEmpty()) {
       return Script.PyjObjects.toString(value);
     }
