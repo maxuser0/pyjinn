@@ -50,10 +50,10 @@ public class ScriptTest {
     assertEquals("foo::bar::baz", env.get("output"));
 
     env = execute("output = 'foo\\tbar   baz  '.split()");
-    assertArrayEquals(new String[] {"foo", "bar", "baz"}, (String[]) env.get("output"));
+    assertEquals(new Script.PyjList(List.of("foo", "bar", "baz")), env.get("output"));
 
     env = execute("output = 'foo[bar]'.split('[')");
-    assertArrayEquals(new String[] {"foo", "bar]"}, (String[]) env.get("output"));
+    assertEquals(new Script.PyjList(List.of("foo", "bar]")), env.get("output"));
 
     env = execute("output = ' \\tfoo \\n'.strip()");
     assertEquals("foo", (String) env.get("output"));
@@ -108,7 +108,7 @@ public class ScriptTest {
   public void javaString() throws Exception {
     // str.split() separator interpreted as a literal string
     env = execute("output = 'foo[xyz]bar'.split('[xyz]')");
-    assertArrayEquals(new String[] {"foo", "bar"}, (String[]) env.get("output"));
+    assertEquals(new Script.PyjList(List.of("foo", "bar")), env.get("output"));
 
     // String.split() separator interpreted as a regex
     env = execute("output = JavaString('foo[xyz]bar').split('[xyz]')");
