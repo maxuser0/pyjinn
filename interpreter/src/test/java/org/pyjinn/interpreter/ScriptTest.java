@@ -4774,6 +4774,415 @@ public class ScriptTest {
                 """));
   }
 
+  @Test
+  public void stringIndexing() throws Exception {
+    execute(
+        """
+        s = "foobar"
+        a = "foo"[0]
+        b = "foo"[2]
+        c = "foo"[-1]
+        d = "foo"[-3]
+        e = s[3]
+        f = s[-2]
+        """);
+
+    assertEquals("f", getVariable("a"));
+    assertEquals("o", getVariable("b"));
+    assertEquals("o", getVariable("c"));
+    assertEquals("f", getVariable("d"));
+    assertEquals("b", getVariable("e"));
+    assertEquals("a", getVariable("f"));
+  }
+
+  @Test
+  public void dictMethods() throws Exception {
+    execute(
+        """
+        d = {"a": 1, "b": 2}
+        keys = set(d.keys())
+        values = set(d.values())
+
+        existing = d.setdefault("a", 99)
+        added_default = d.setdefault("c", 3)
+        added_none = d.setdefault("d")
+        final_a = d["a"]
+        final_c = d["c"]
+        has_d = "d" in d
+        final_d = d["d"]
+        """);
+
+    assertEquals(new Script.PyjSet(Set.of("a", "b")), getVariable("keys"));
+    assertEquals(new Script.PyjSet(Set.of(1, 2)), getVariable("values"));
+    assertEquals(1, getVariable("existing"));
+    assertEquals(3, getVariable("added_default"));
+    assertNull(env.get("added_none"));
+    assertEquals(1, getVariable("final_a"));
+    assertEquals(3, getVariable("final_c"));
+    assertEquals(true, getVariable("has_d"));
+    assertNull(env.get("final_d"));
+  }
+
+  @Test
+  public void stringIterability() throws Exception {
+    execute(
+        """
+        chars = []
+        for ch in "abc":
+          chars.append(ch)
+        as_list = list("abc")
+        as_tuple = tuple("abc")
+        as_enum = list(enumerate("ab"))
+        as_enum_start = list(enumerate("ab", 10))
+        """);
+
+    assertEquals(List.of("a", "b", "c"), getVariable(Script.PyjList.class, "chars").getJavaList());
+    assertEquals(List.of("a", "b", "c"), getVariable(Script.PyjList.class, "as_list").getJavaList());
+    assertEquals(Script.PyjTuple.of("a", "b", "c"), getVariable("as_tuple"));
+    assertEquals(
+        List.of(Script.PyjTuple.of(0, "a"), Script.PyjTuple.of(1, "b")),
+        getVariable(Script.PyjList.class, "as_enum").getJavaList());
+    assertEquals(
+        List.of(Script.PyjTuple.of(10, "a"), Script.PyjTuple.of(11, "b")),
+        getVariable(Script.PyjList.class, "as_enum_start").getJavaList());
+  }
+
+  @Test
+  public void builtinMathCharAndEnumerate() throws Exception {
+    execute(
+        """
+        abs_neg = abs(-5)
+        abs_pos = abs(5)
+        abs_zero = abs(0)
+        abs_float = abs(-3.5)
+
+        round_down = round(3.2)
+        round_up = round(3.7)
+        round_neg = round(-2.3)
+
+        min_int = min(3, 1, 2)
+        min_mixed = min(1.5, 2, -0.5)
+        max_int = max(3, 1, 2)
+        max_mixed = max(1.5, 2, -0.5)
+
+        ord_a = ord("A")
+        ord_z = ord("z")
+        chr_a = chr(65)
+        chr_z = chr(122)
+        chr_emoji = chr(0x1F600)
+
+        enum_default = list(enumerate(["x", "y", "z"]))
+        enum_start = list(enumerate(("x", "y"), 5))
+        """);
+
+    assertEquals(5, getVariable("abs_neg"));
+    assertEquals(5, getVariable("abs_pos"));
+    assertEquals(0, getVariable("abs_zero"));
+    assertEquals(3.5, getVariable("abs_float"));
+
+    assertEquals(3, getVariable("round_down"));
+    assertEquals(4, getVariable("round_up"));
+    assertEquals(-2, getVariable("round_neg"));
+
+    assertEquals(1, getVariable("min_int"));
+    assertEquals(-0.5, getVariable("min_mixed"));
+    assertEquals(3, getVariable("max_int"));
+    assertEquals(2, getVariable("max_mixed"));
+
+    assertEquals(65, getVariable("ord_a"));
+    assertEquals(122, getVariable("ord_z"));
+    assertEquals("A", getVariable("chr_a"));
+    assertEquals("z", getVariable("chr_z"));
+    assertEquals("\uD83D\uDE00", getVariable("chr_emoji"));
+
+    assertEquals(
+        List.of(
+            Script.PyjTuple.of(0, "x"), Script.PyjTuple.of(1, "y"), Script.PyjTuple.of(2, "z")),
+        getVariable(Script.PyjList.class, "enum_default").getJavaList());
+    assertEquals(
+        List.of(Script.PyjTuple.of(5, "x"), Script.PyjTuple.of(6, "y")),
+        getVariable(Script.PyjList.class, "enum_start").getJavaList());
+  }
+
+  @Test
+  public void customGetitemWithSlice() throws Exception {
+    execute(
+        """
+        class SliceRecorder:
+          def __getitem__(self, key):
+            return (key.start, key.stop, key.step)
+
+        r = SliceRecorder()
+        s1 = r[1:5:2]
+        s2 = r[:3]
+        s3 = r[2:]
+        s4 = r[::2]
+        s5 = r[:]
+        """);
+
+    assertEquals(Script.PyjTuple.of(1, 5, 2), getVariable("s1"));
+    assertEquals(Script.PyjTuple.of(null, 3, null), getVariable("s2"));
+    assertEquals(Script.PyjTuple.of(2, null, null), getVariable("s3"));
+    assertEquals(Script.PyjTuple.of(null, null, 2), getVariable("s4"));
+    assertEquals(Script.PyjTuple.of(null, null, null), getVariable("s5"));
+  }
+
+  @Test
+  public void sliceNotationForJavaListStringAndArray() throws Exception {
+    execute(
+        """
+        Integer = JavaClass("java.lang.Integer")
+
+        s = "abcdef"
+        s_mid = s[1:4]
+        s_prefix = s[:3]
+        s_suffix = s[3:]
+        s_neg = s[-3:-1]
+        s_full = s[:]
+
+        jl = JavaList([10, 20, 30, 40, 50])
+        jl_mid = jl[1:4]
+        jl_prefix = jl[:2]
+        jl_suffix = jl[3:]
+        jl_neg = jl[-2:]
+
+        obj_arr = JavaArray(("a", "b", "c", "d"))
+        obj_mid = obj_arr[1:3]
+        obj_prefix = obj_arr[:2]
+        obj_neg = obj_arr[-2:]
+
+        int_arr = JavaArray((10, 20, 30, 40), Integer.TYPE)
+        int_mid = int_arr[1:3]
+        int_prefix = int_arr[:-1]
+
+        t = (10, 20, 30, 40)
+        t_mid = t[1:-1]
+        """);
+
+    assertEquals("bcd", getVariable("s_mid"));
+    assertEquals("abc", getVariable("s_prefix"));
+    assertEquals("def", getVariable("s_suffix"));
+    assertEquals("de", getVariable("s_neg"));
+    assertEquals("abcdef", getVariable("s_full"));
+
+    assertEquals(List.of(20, 30, 40), getVariable(List.class, "jl_mid"));
+    assertEquals(List.of(10, 20), getVariable(List.class, "jl_prefix"));
+    assertEquals(List.of(40, 50), getVariable(List.class, "jl_suffix"));
+    assertEquals(List.of(40, 50), getVariable(List.class, "jl_neg"));
+
+    assertArrayEquals(new Object[] {"b", "c"}, getVariable(Object[].class, "obj_mid"));
+    assertArrayEquals(new Object[] {"a", "b"}, getVariable(Object[].class, "obj_prefix"));
+    assertArrayEquals(new Object[] {"c", "d"}, getVariable(Object[].class, "obj_neg"));
+
+    assertArrayEquals(new int[] {20, 30}, getVariable(int[].class, "int_mid"));
+    assertArrayEquals(new int[] {10, 20, 30}, getVariable(int[].class, "int_prefix"));
+
+    assertEquals(Script.PyjTuple.of(20, 30), getVariable("t_mid"));
+  }
+
+  @Test
+  public void tupleAndListConstructors() throws Exception {
+    execute(
+        """
+        Integer = JavaClass("java.lang.Integer")
+        obj_arr = JavaArray(("a", "b"))
+        int_arr = JavaArray((1, 2, 3), Integer.TYPE)
+        java_list = JavaList([4, 5])
+
+        t_empty = tuple()
+        t_str = tuple("abc")
+        t_obj_arr = tuple(obj_arr)
+        t_int_arr = tuple(int_arr)
+        t_iterable = tuple(java_list)
+
+        l_empty = list()
+        l_str = list("abc")
+        l_obj_arr = list(obj_arr)
+        l_int_arr = list(int_arr)
+        l_iterable = list(java_list)
+        """);
+
+    assertEquals(Script.PyjTuple.of(), getVariable("t_empty"));
+    assertEquals(Script.PyjTuple.of("a", "b", "c"), getVariable("t_str"));
+    assertEquals(Script.PyjTuple.of("a", "b"), getVariable("t_obj_arr"));
+    assertEquals(Script.PyjTuple.of(1, 2, 3), getVariable("t_int_arr"));
+    assertEquals(Script.PyjTuple.of(4, 5), getVariable("t_iterable"));
+
+    assertEquals(List.of(), getVariable(Script.PyjList.class, "l_empty").getJavaList());
+    assertEquals(List.of("a", "b", "c"), getVariable(Script.PyjList.class, "l_str").getJavaList());
+    assertEquals(List.of("a", "b"), getVariable(Script.PyjList.class, "l_obj_arr").getJavaList());
+    assertEquals(List.of(1, 2, 3), getVariable(Script.PyjList.class, "l_int_arr").getJavaList());
+    assertEquals(List.of(4, 5), getVariable(Script.PyjList.class, "l_iterable").getJavaList());
+  }
+
+  @Test
+  public void tupleAssignmentFromJavaArray() throws Exception {
+    execute(
+        """
+        Integer = JavaClass("java.lang.Integer")
+        a, b, c = JavaArray(("x", "y", "z"))
+        i, j = JavaArray((10, 20), Integer.TYPE)
+        first, second = "hello world".split()
+        """);
+
+    assertEquals("x", getVariable("a"));
+    assertEquals("y", getVariable("b"));
+    assertEquals("z", getVariable("c"));
+    assertEquals(10, getVariable("i"));
+    assertEquals(20, getVariable("j"));
+    assertEquals("hello", getVariable("first"));
+    assertEquals("world", getVariable("second"));
+  }
+
+  @Test
+  public void tupleImmutability() throws Exception {
+    var exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                execute(
+                    """
+                    t = (1, 2, 3)
+                    t[0] = 99
+                    """));
+    assertEquals("'tuple' object does not support item assignment", exception.getMessage());
+
+    // Mutating via explicit JavaArray() access is allowed.
+    execute(
+        """
+        t = (1, 2, 3)
+        arr = JavaArray(t)
+        arr[0] = 99
+        """);
+    assertEquals(Script.PyjTuple.of(99, 2, 3), getVariable("t"));
+  }
+
+  @Test
+  public void scriptFunctionPassedToJavaPredicate() throws Exception {
+    execute(
+        """
+        def is_even(x):
+          return x % 2 == 0
+
+        evens = JavaList([1, 2, 3, 4, 5, 6]).stream().filter(is_even).toList()
+        """);
+
+    assertEquals(List.of(2, 4, 6), getVariable(List.class, "evens"));
+  }
+
+  public interface PublicGreeter {
+    String greet(String name);
+  }
+
+  private static class PrivateGreeterImpl implements PublicGreeter {
+    @Override
+    public String greet(String name) {
+      return "hello " + name;
+    }
+  }
+
+  public static class PublicBaseAdder {
+    public int add(int a, int b) {
+      return a + b;
+    }
+  }
+
+  private static class PrivateSubAdder extends PublicBaseAdder {}
+
+  public static PublicGreeter createPrivateGreeter() {
+    return new PrivateGreeterImpl();
+  }
+
+  public static PublicBaseAdder createPrivateAdder() {
+    return new PrivateSubAdder();
+  }
+
+  @Test
+  public void nonPublicClassMethodLookup() throws Exception {
+    execute(
+        """
+        ScriptTest = JavaClass("org.pyjinn.interpreter.ScriptTest")
+        greeter = ScriptTest.createPrivateGreeter()
+        adder = ScriptTest.createPrivateAdder()
+        greeting = greeter.greet("world")
+        total = adder.add(3, 4)
+        """);
+
+    assertEquals("hello world", getVariable("greeting"));
+    assertEquals(7, getVariable("total"));
+  }
+
+  @Test
+  public void boundPythonMethods() throws Exception {
+    execute(
+        """
+        class Accumulator:
+          def __init__(self, value):
+            self.value = value
+
+          def add(self, x, scale=1):
+            self.value += x * scale
+            return self.value
+
+        acc = Accumulator(10)
+        f = acc.add
+        r1 = f(5)
+        r2 = f(3, scale=2)
+        final_val = acc.value
+        """);
+
+    assertEquals(15, getVariable("r1"));
+    assertEquals(21, getVariable("r2"));
+    assertEquals(21, getVariable("final_val"));
+  }
+
+  @Test
+  public void javaArrayTruthiness() throws Exception {
+    execute(
+        """
+        Integer = JavaClass("java.lang.Integer")
+        empty_obj = JavaArray(())
+        non_empty_obj = JavaArray((1,))
+        empty_int = JavaArray((), Integer.TYPE)
+        non_empty_int = JavaArray((0,), Integer.TYPE)
+
+        b_empty_obj = bool(empty_obj)
+        b_non_empty_obj = bool(non_empty_obj)
+        b_empty_int = bool(empty_int)
+        b_non_empty_int = bool(non_empty_int)
+
+        branch = "truthy" if empty_obj else "falsy"
+        """);
+
+    assertEquals(false, getVariable("b_empty_obj"));
+    assertEquals(true, getVariable("b_non_empty_obj"));
+    assertEquals(false, getVariable("b_empty_int"));
+    assertEquals(true, getVariable("b_non_empty_int"));
+    assertEquals("falsy", getVariable("branch"));
+  }
+
+  @Test
+  public void functionDefDefaultArgsAndKwargs() throws Exception {
+    execute(
+        """
+        def fmt(a, b="B", c="C", **kwargs):
+          extra = kwargs.get("extra", 0)
+          return f"{a}-{b}-{c}-{extra}"
+
+        r1 = fmt("A")
+        r2 = fmt("A", "B2")
+        r3 = fmt("A", c="C2")
+        r4 = fmt(c="C3", a="A3", extra=42)
+        r5 = fmt("A", **{"b": "B4", "extra": 99})
+        """);
+
+    assertEquals("A-B-C-0", getVariable("r1"));
+    assertEquals("A-B2-C-0", getVariable("r2"));
+    assertEquals("A-B-C2-0", getVariable("r3"));
+    assertEquals("A3-B-C3-42", getVariable("r4"));
+    assertEquals("A-B4-C-99", getVariable("r5"));
+  }
+
   private Object getVariable(String variableName) {
     return getVariable(Object.class, variableName);
   }
@@ -4799,30 +5208,8 @@ public class ScriptTest {
     return env;
   }
 
-  // TODO(maxuser): Add tests for:
-  // - dataclasses (mutable @dataclass, immutable @dataclass(Frozen=True))
-  // - assignment to class instance fields
-  // - assignment to class-level fields
-  // - calling instance methods
-  // - calling static methods
-  // - calling class methods
-  // - indexing string, e.g. "foo"[0] == "f"
-  // - dict methods: keys(), values(), setdefault(key, default=None)
-  // - iterability of strings with for/list()/tuple()/enumerate()
-  // - new built-in functions: abs, round, min, max, ord, chr, enumerate
-  // - raising Python-defined exception types
-  // - catching exceptions without a declared type or variable name
-  // - __getitem__ operator with slices: items[lower:upper:step] (step not implemented)
-  // - slice notation for Java List, String, and array types
-  // - `is`, `is not`, and `not in` binary in-fix operators
-  // - tuple and list constructors which take no params or String, array, or Iterable<?>
-  // - tuple assignment from Java array
-  // - enforce immutability of tuples (unless Java array is explicitly accessed)
-  // - passing script functions to Java methods taking functional params like Predicate<T>
-  // - when checking methods of a non-public class, search for a public interface or superclass
-  // - bound Python methods, e.g. `f = obj.func` where obj.func(...) is invoked by f(...)
-  // - empty Java array treated as False in a bool context
-  // - function defs and calls with default args and kwargs
+  // TODO(maxuser): Add interpreter support for:
+  // - slice step in built-in sequence slicing: items[lower:upper:step]
 
   // TODO(maxuser): Implement parity for most common str methods
 }
