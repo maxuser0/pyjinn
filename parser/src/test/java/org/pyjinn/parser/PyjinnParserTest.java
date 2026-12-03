@@ -2756,6 +2756,160 @@ class PyjinnParserTest {
     assertName("Meta", kw.get("value"));
   }
 
+  @Test
+  void matchTier1Patterns() throws Exception {
+    var parserOutput =
+        parseTrees(
+            """
+            match status:
+              case 200 | 201 as code:
+                x = code
+              case -1:
+                x = "neg"
+              case Status.OK:
+                x = "ok"
+              case None | True | False:
+                x = "singleton"
+              case (val) if val > 0:
+                x = val
+              case _:
+                x = 0
+            """);
+    var matchNode = getSingletonStatement(parserOutput.jsonAst()).getAsJsonObject();
+    assertEquals("Match", matchNode.get("type").getAsString());
+    assertName("status", matchNode.get("subject"));
+
+    var cases = matchNode.get("cases").getAsJsonArray();
+    assertEquals(6, cases.size());
+
+    // case 200 | 201 as code:
+    var c0 = cases.get(0).getAsJsonObject();
+    assertEquals("match_case", c0.get("type").getAsString());
+    assertTrue(c0.get("guard").isJsonNull());
+    var p0 = c0.get("pattern").getAsJsonObject();
+    assertEquals("MatchAs", p0.get("type").getAsString());
+    assertEquals("code", p0.get("name").getAsString());
+    var p0Inner = p0.get("pattern").getAsJsonObject();
+    assertEquals("MatchOr", p0Inner.get("type").getAsString());
+    assertEquals(2, p0Inner.get("patterns").getAsJsonArray().size());
+
+    // case -1:
+    var p1 = cases.get(1).getAsJsonObject().get("pattern").getAsJsonObject();
+    assertEquals("MatchValue", p1.get("type").getAsString());
+    var p1Val = p1.get("value").getAsJsonObject();
+    assertEquals("UnaryOp", p1Val.get("type").getAsString());
+    assertEquals("USub", p1Val.get("op").getAsJsonObject().get("type").getAsString());
+    assertEquals(1L, p1Val.get("operand").getAsJsonObject().get("value").getAsLong());
+
+    // case Status.OK:
+    var p2 = cases.get(2).getAsJsonObject().get("pattern").getAsJsonObject();
+    assertEquals("MatchValue", p2.get("type").getAsString());
+    var p2Val = p2.get("value").getAsJsonObject();
+    assertEquals("Attribute", p2Val.get("type").getAsString());
+    assertName("Status", p2Val.get("value"));
+    assertEquals("OK", p2Val.get("attr").getAsString());
+
+    // case None | True | False:
+    var p3 = cases.get(3).getAsJsonObject().get("pattern").getAsJsonObject();
+    assertEquals("MatchOr", p3.get("type").getAsString());
+    var p3Branches = p3.get("patterns").getAsJsonArray();
+    assertEquals(3, p3Branches.size());
+    assertEquals("MatchSingleton", p3Branches.get(0).getAsJsonObject().get("type").getAsString());
+    assertTrue(p3Branches.get(0).getAsJsonObject().get("value").isJsonNull());
+    assertTrue(p3Branches.get(1).getAsJsonObject().get("value").getAsBoolean());
+    assertFalse(p3Branches.get(2).getAsJsonObject().get("value").getAsBoolean());
+
+    // case (val) if val > 0:
+    var c4 = cases.get(4).getAsJsonObject();
+    var p4 = c4.get("pattern").getAsJsonObject();
+    assertEquals("MatchAs", p4.get("type").getAsString());
+    assertTrue(p4.get("pattern").isJsonNull());
+    assertEquals("val", p4.get("name").getAsString());
+    assertEquals("Compare", c4.get("guard").getAsJsonObject().get("type").getAsString());
+
+    // case _:
+    var p5 = cases.get(5).getAsJsonObject().get("pattern").getAsJsonObject();
+    assertEquals("MatchAs", p5.get("type").getAsString());
+    assertTrue(p5.get("pattern").isJsonNull());
+    assertTrue(p5.get("name").isJsonNull());
+  }
+
+  @Test
+  void matchSubjectTupleAndSoftKeywords() throws Exception {
+    var tupleMatch =
+        parseTrees(
+            """
+            match a, b:
+              case _:
+                pass
+            """);
+    var matchNode = getSingletonStatement(tupleMatch.jsonAst()).getAsJsonObject();
+    assertEquals("Match", matchNode.get("type").getAsString());
+    var subject = matchNode.get("subject").getAsJsonObject();
+    assertEquals("Tuple", subject.get("type").getAsString());
+    assertEquals(2, subject.get("elts").getAsJsonArray().size());
+
+    var softKw =
+        parseTrees(
+            """
+            match = 1
+            case = match + 2
+            """);
+    var body = softKw.jsonAst().getAsJsonObject().get("body").getAsJsonArray();
+    assertEquals(2, body.size());
+    assertEquals("Assign", body.get(0).getAsJsonObject().get("type").getAsString());
+    assertEquals("Assign", body.get(1).getAsJsonObject().get("type").getAsString());
+  }
+
+  @Test
+  void matchUnsupportedAndInvalidPatterns() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            parseTrees(
+                """
+                match x:
+                  case f"{y}":
+                    pass
+                """));
+    assertThrows(
+        UnsupportedOperationException.class,
+        () ->
+            parseTrees(
+                """
+                match x:
+                  case [a, b]:
+                    pass
+                """));
+    assertThrows(
+        UnsupportedOperationException.class,
+        () ->
+            parseTrees(
+                """
+                match x:
+                  case a, b:
+                    pass
+                """));
+    assertThrows(
+        UnsupportedOperationException.class,
+        () ->
+            parseTrees(
+                """
+                match x:
+                  case {"a": v}:
+                    pass
+                """));
+    assertThrows(
+        UnsupportedOperationException.class,
+        () ->
+            parseTrees(
+                """
+                match x:
+                  case Point(a, b):
+                    pass
+                """));
+  }
+
   private JsonElement getSingletonStatement(JsonElement astRoot) {
     var module = astRoot.getAsJsonObject();
     assertEquals("Module", module.get("type").getAsString());

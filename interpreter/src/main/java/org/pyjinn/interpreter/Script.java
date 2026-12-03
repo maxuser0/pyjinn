@@ -920,6 +920,17 @@ public class Script {
                   filename, getLineno(element), items, parseStatementBlock(getBody(element)));
             }
 
+          case "Match":
+            {
+              var subject = parseExpression(getAttr(element, "subject"));
+              var casesArray = getAttr(element, "cases").getAsJsonArray();
+              var cases = new ArrayList<MatchCase>(casesArray.size());
+              for (var caseElement : casesArray) {
+                cases.add(parseMatchCase(caseElement));
+              }
+              return new MatchBlock(getLineno(element), subject, cases);
+            }
+
           case "Raise":
             return new RaiseStatement(getLineno(element), parseExpression(getAttr(element, "exc")));
 
@@ -995,6 +1006,136 @@ public class Script {
         scopeParseStateStack.peek().defineVariable(exceptionHandler.exceptionVariable.get().name());
       }
       return exceptionHandler;
+    }
+
+    private MatchCase parseMatchCase(JsonElement element) {
+      var pattern = parsePattern(getAttr(element, "pattern"));
+      var boundNames = validateAndCollectPatternBindings(pattern);
+      var scopeParseState = scopeParseStateStack.peek();
+      for (var name : boundNames) {
+        scopeParseState.defineVariable(name);
+      }
+      var guardElem = getAttr(element, "guard");
+      Optional<Expression> guard =
+          (guardElem == null || guardElem.isJsonNull())
+              ? Optional.empty()
+              : Optional.of(parseExpression(guardElem));
+      var body = parseStatementBlock(getBody(element));
+      return new MatchCase(pattern, guard, body);
+    }
+
+    private MatchPattern parsePattern(JsonElement element) {
+      String type = getType(element);
+      int lineno = getLineno(element);
+      switch (type) {
+        case "MatchValue":
+          {
+            var value = parseExpression(getAttr(element, "value"));
+            if (value instanceof FormattedString) {
+              throw new ParseException(
+                  "%s:%d: f-strings are not allowed in match patterns".formatted(filename, lineno));
+            }
+            return new MatchValue(lineno, value);
+          }
+
+        case "MatchSingleton":
+          {
+            var valueElem = getAttr(element, "value");
+            final Object value;
+            if (valueElem.isJsonNull()) {
+              value = null;
+            } else {
+              value = valueElem.getAsBoolean();
+            }
+            return new MatchSingleton(lineno, value);
+          }
+
+        case "MatchAs":
+          {
+            var subElem = getAttr(element, "pattern");
+            Optional<MatchPattern> subPattern =
+                (subElem == null || subElem.isJsonNull())
+                    ? Optional.empty()
+                    : Optional.of(parsePattern(subElem));
+            var nameElem = getAttr(element, "name");
+            Optional<String> name =
+                (nameElem == null || nameElem.isJsonNull())
+                    ? Optional.empty()
+                    : Optional.of(nameElem.getAsString());
+            return new MatchAs(lineno, subPattern, name);
+          }
+
+        case "MatchOr":
+          {
+            var patternsArray = getAttr(element, "patterns").getAsJsonArray();
+            var patterns = new ArrayList<MatchPattern>(patternsArray.size());
+            for (var p : patternsArray) {
+              patterns.add(parsePattern(p));
+            }
+            return new MatchOr(lineno, patterns);
+          }
+
+        default:
+          throw new ParseException(
+              "%s:%d: Pattern type not supported yet: %s".formatted(filename, lineno, type));
+      }
+    }
+
+    private boolean isIrrefutablePattern(MatchPattern pattern) {
+      return switch (pattern) {
+        case MatchAs matchAs ->
+            matchAs.pattern().isEmpty() || isIrrefutablePattern(matchAs.pattern().get());
+        case MatchOr matchOr -> matchOr.patterns().stream().anyMatch(this::isIrrefutablePattern);
+        case MatchValue ignored -> false;
+        case MatchSingleton ignored -> false;
+      };
+    }
+
+    private Set<String> validateAndCollectPatternBindings(MatchPattern pattern) {
+      return switch (pattern) {
+        case MatchValue ignored -> Set.of();
+        case MatchSingleton ignored -> Set.of();
+        case MatchAs matchAs -> {
+          var names = new LinkedHashSet<String>();
+          if (matchAs.pattern().isPresent()) {
+            names.addAll(validateAndCollectPatternBindings(matchAs.pattern().get()));
+          }
+          if (matchAs.name().isPresent()) {
+            String name = matchAs.name().get();
+            if (!names.add(name)) {
+              throw new ParseException(
+                  "%s:%d: multiple assignments to name '%s' in pattern"
+                      .formatted(filename, matchAs.lineno(), name));
+            }
+          }
+          yield names;
+        }
+        case MatchOr matchOr -> {
+          Set<String> expectedNames = null;
+          var patterns = matchOr.patterns();
+          for (int i = 0; i < patterns.size(); ++i) {
+            var branch = patterns.get(i);
+            if (i < patterns.size() - 1 && isIrrefutablePattern(branch)) {
+              String kind =
+                  (branch instanceof MatchAs ma && ma.name().isPresent())
+                      ? "name capture '%s'".formatted(ma.name().get())
+                      : "wildcard";
+              throw new ParseException(
+                  "%s:%d: %s makes remaining patterns unreachable"
+                      .formatted(filename, branch.lineno(), kind));
+            }
+            var branchNames = validateAndCollectPatternBindings(branch);
+            if (expectedNames == null) {
+              expectedNames = branchNames;
+            } else if (!expectedNames.equals(branchNames)) {
+              throw new ParseException(
+                  "%s:%d: alternative patterns bind different names"
+                      .formatted(filename, matchOr.lineno()));
+            }
+          }
+          yield expectedNames == null ? Set.of() : expectedNames;
+        }
+      };
     }
 
     private List<FunctionArg> parseFunctionArgs(JsonArray args) {
@@ -3073,6 +3214,70 @@ public class Script {
     public String toString() {
       var itemsStr = items.stream().map(WithItem::toString).collect(joining(", "));
       return "with %s:\n  %s\n".formatted(itemsStr, body.toString().replaceAll("\n", "\n  "));
+    }
+  }
+
+  public sealed interface MatchPattern {
+    int lineno();
+  }
+
+  public record MatchValue(int lineno, Expression value) implements MatchPattern {
+    @Override
+    public String toString() {
+      return value.toString();
+    }
+  }
+
+  public record MatchSingleton(int lineno, Object value) implements MatchPattern {
+    @Override
+    public String toString() {
+      if (value == null) {
+        return "None";
+      }
+      return Boolean.TRUE.equals(value) ? "True" : "False";
+    }
+  }
+
+  public record MatchAs(int lineno, Optional<MatchPattern> pattern, Optional<String> name)
+      implements MatchPattern {
+    @Override
+    public String toString() {
+      if (pattern.isEmpty() && name.isEmpty()) {
+        return "_";
+      }
+      if (pattern.isEmpty()) {
+        return name.get();
+      }
+      return "%s as %s".formatted(pattern.get(), name.get());
+    }
+  }
+
+  public record MatchOr(int lineno, List<MatchPattern> patterns) implements MatchPattern {
+    @Override
+    public String toString() {
+      return patterns.stream().map(Object::toString).collect(joining(" | "));
+    }
+  }
+
+  public record MatchCase(MatchPattern pattern, Optional<Expression> guard, Statement body) {
+    @Override
+    public String toString() {
+      String guardStr = guard.map(g -> " if " + g).orElse("");
+      return "case %s%s:\n  %s"
+          .formatted(pattern, guardStr, body.toString().replaceAll("\n", "\n  "));
+    }
+  }
+
+  public record MatchBlock(int lineno, Expression subject, List<MatchCase> cases)
+      implements Statement {
+    @Override
+    public String toString() {
+      var out = new StringBuilder();
+      out.append("match %s:\n".formatted(subject));
+      for (var c : cases) {
+        out.append("  %s\n".formatted(c.toString().replaceAll("\n", "\n  ")));
+      }
+      return out.toString();
     }
   }
 

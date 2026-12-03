@@ -164,6 +164,8 @@ class Compiler {
       compileTryBlock(tryBlock, code);
     } else if (statement instanceof WithBlock withBlock) {
       compileWithBlock(withBlock, code);
+    } else if (statement instanceof MatchBlock matchBlock) {
+      compileMatchBlock(matchBlock, code);
     } else if (statement instanceof FunctionDef function) {
       compileFunctionDef(function, code);
     } else if (statement instanceof ClassDef classDef) {
@@ -647,6 +649,86 @@ class Compiler {
     code.addInstruction(withLineno, new Instruction.WithFinishException());
 
     instructions.set(jumpPastSource, jumpPastExceptionHandler.createJumpTo(instructions.size()));
+  }
+
+  private void compileMatchBlock(MatchBlock matchBlock, Code code) {
+    // Evaluate subject once and keep it on top of the data stack while testing cases.
+    // Pop it immediately before entering a matched case body (or on fallthrough) so that
+    // case bodies run at the enclosing statementStackDepth.
+    int matchLineno = matchBlock.lineno();
+    lineno = matchLineno;
+    compileExpression(matchBlock.subject(), code);
+
+    var jumpsToEnd = new DeferredJumpList(code);
+    for (var matchCase : matchBlock.cases()) {
+      var failJumps = new DeferredJumpList(code);
+      compilePattern(matchCase.pattern(), failJumps, code);
+
+      if (matchCase.guard().isPresent()) {
+        compileExpression(matchCase.guard().get(), code);
+        failJumps.createDeferredJump(lineno, new Instruction.PopJumpIfFalse.Placeholder());
+      }
+
+      code.addInstruction(lineno, new Instruction.PopData());
+      compileStatement(matchCase.body(), code);
+      jumpsToEnd.createDeferredJump(lineno, new Instruction.Jump.Placeholder());
+
+      failJumps.finalizeJumps();
+    }
+
+    code.addInstruction(matchLineno, new Instruction.PopData());
+    jumpsToEnd.finalizeJumps();
+  }
+
+  private void compilePattern(MatchPattern pattern, DeferredJumpList failJumps, Code code) {
+    if (pattern.lineno() != -1) {
+      lineno = pattern.lineno();
+    }
+    switch (pattern) {
+      case MatchSingleton singleton -> {
+        code.addInstruction(lineno, new Instruction.DupData());
+        code.addInstruction(lineno, new Instruction.Constant(singleton.value()));
+        code.addInstruction(lineno, new Instruction.Comparison(Comparison.Op.IS));
+        failJumps.createDeferredJump(lineno, new Instruction.PopJumpIfFalse.Placeholder());
+      }
+      case MatchValue matchValue -> {
+        code.addInstruction(lineno, new Instruction.DupData());
+        compileExpression(matchValue.value(), code);
+        code.addInstruction(lineno, new Instruction.Comparison(Comparison.Op.EQ));
+        failJumps.createDeferredJump(lineno, new Instruction.PopJumpIfFalse.Placeholder());
+      }
+      case MatchAs matchAs -> {
+        if (matchAs.pattern().isPresent()) {
+          compilePattern(matchAs.pattern().get(), failJumps, code);
+        }
+        if (matchAs.name().isPresent()) {
+          String name = matchAs.name().get();
+          code.addInstruction(lineno, new Instruction.DupData());
+          Integer index = code.variableNameToIndex.apply(name);
+          if (index != null) {
+            code.addInstruction(lineno, new Instruction.StoreToLocalVariableByIndex(index));
+          } else {
+            code.addInstruction(lineno, new Instruction.StoreToVariableByName(name));
+          }
+        }
+      }
+      case MatchOr matchOr -> {
+        var matchJumps = new DeferredJumpList(code);
+        var patterns = matchOr.patterns();
+        for (int i = 0; i < patterns.size(); ++i) {
+          boolean isLast = i == patterns.size() - 1;
+          if (isLast) {
+            compilePattern(patterns.get(i), failJumps, code);
+          } else {
+            var nextBranchJumps = new DeferredJumpList(code);
+            compilePattern(patterns.get(i), nextBranchJumps, code);
+            matchJumps.createDeferredJump(lineno, new Instruction.Jump.Placeholder());
+            nextBranchJumps.finalizeJumps();
+          }
+        }
+        matchJumps.finalizeJumps();
+      }
+    }
   }
 
   private void compileFunctionDef(FunctionDef functionDef, Code code) {

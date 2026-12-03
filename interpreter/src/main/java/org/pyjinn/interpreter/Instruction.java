@@ -1708,6 +1708,20 @@ sealed interface Instruction {
     }
   }
 
+  record DupData() implements Instruction {
+    @Override
+    public Context execute(Context context) {
+      context.pushData(context.peekData());
+      ++context.ip;
+      return context;
+    }
+
+    @Override
+    public int stackOffset() {
+      return 1;
+    }
+  }
+
   record GlobalExpressionHandler(Consumer<Object> handler) implements Instruction {
     @Override
     public Context execute(Context context) {

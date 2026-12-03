@@ -4450,6 +4450,330 @@ public class ScriptTest {
                 """));
   }
 
+  @Test
+  public void matchLiteralsSingletonsAndWildcard() throws Exception {
+    execute(
+        """
+        def classify(v):
+          match v:
+            case None:
+              return "none"
+            case True:
+              return "true"
+            case False:
+              return "false"
+            case 0:
+              return "zero"
+            case -1:
+              return "neg-one"
+            case -2.5:
+              return "neg-float"
+            case "hello" " world":
+              return "greeting"
+            case _:
+              return "other"
+
+        r_none = classify(None)
+        r_true = classify(True)
+        r_false = classify(False)
+        r_zero = classify(0)
+        r_one = classify(1)
+        r_neg = classify(-1)
+        r_float = classify(-2.5)
+        r_str = classify("hello world")
+        r_other = classify("xyz")
+        """);
+    assertVariableValue("none", "r_none");
+    assertVariableValue("true", "r_true");
+    assertVariableValue("false", "r_false");
+    assertVariableValue("zero", "r_zero");
+    assertVariableValue("other", "r_one");
+    assertVariableValue("neg-one", "r_neg");
+    assertVariableValue("neg-float", "r_float");
+    assertVariableValue("greeting", "r_str");
+    assertVariableValue("other", "r_other");
+
+    // No matching case falls through cleanly.
+    execute(
+        """
+        x = "unchanged"
+        match 99:
+          case 1:
+            x = "one"
+          case 2:
+            x = "two"
+        """);
+    assertVariableValue("unchanged", "x");
+  }
+
+  @Test
+  public void matchDottedValuesAndCustomEq() throws Exception {
+    execute(
+        """
+        class NestedStatus:
+          RETRY = 503
+
+        class Status:
+          OK = 200
+          NOT_FOUND = 404
+          Nested = NestedStatus
+
+        def handle(code):
+          match code:
+            case Status.OK:
+              return "ok"
+            case Status.NOT_FOUND:
+              return "missing"
+            case Status.Nested.RETRY:
+              return "retry"
+            case _:
+              return "unknown"
+
+        a = handle(200)
+        b = handle(404)
+        c = handle(503)
+        d = handle(999)
+        """);
+    assertVariableValue("ok", "a");
+    assertVariableValue("missing", "b");
+    assertVariableValue("retry", "c");
+    assertVariableValue("unknown", "d");
+
+    // Custom __eq__ on subject.
+    execute(
+        """
+        class Box:
+          def __init__(self, v):
+            self.v = v
+          def __eq__(self, other):
+            return self.v == other
+
+        match Box(42):
+          case 10:
+            res = "ten"
+          case 42:
+            res = "forty-two"
+          case _:
+            res = "other"
+        """);
+    assertVariableValue("forty-two", "res");
+  }
+
+  @Test
+  public void matchOrAsCaptureAndGuards() throws Exception {
+    execute(
+        """
+        def describe(x):
+          match x:
+            case 200 | 201 as code:
+              return f"ok:{code}"
+            case (400 as err) | (404 as err):
+              return f"client:{err}"
+            case n if n >= 500:
+              return f"server:{n}"
+            case (v) if v < 0:
+              return f"neg:{v}"
+            case _:
+              return "other"
+
+        r1 = describe(200)
+        r2 = describe(201)
+        r3 = describe(404)
+        r4 = describe(503)
+        r5 = describe(-7)
+        r6 = describe(302)
+        """);
+    assertVariableValue("ok:200", "r1");
+    assertVariableValue("ok:201", "r2");
+    assertVariableValue("client:404", "r3");
+    assertVariableValue("server:503", "r4");
+    assertVariableValue("neg:-7", "r5");
+    assertVariableValue("other", "r6");
+
+    // Subject evaluated only once, OR short-circuits, failed pattern does not bind,
+    // failed guard preserves binding.
+    execute(
+        """
+        eval_count = 0
+        def get_subject():
+          global eval_count
+          eval_count += 1
+          return 1
+
+        unbound_check = "original"
+        match get_subject():
+          case 99 as unbound_check:
+            res = "bad"
+          case 1 | NonExistent.ATTR:
+            res = "short-circuited"
+
+        guard_var = "before"
+        match 5:
+          case guard_var if guard_var > 10:
+            guard_res = "big"
+          case _:
+            guard_res = f"small:{guard_var}"
+        """);
+    assertVariableValue(1, "eval_count");
+    assertVariableValue("original", "unbound_check");
+    assertVariableValue("short-circuited", "res");
+    assertVariableValue(5, "guard_var");
+    assertVariableValue("small:5", "guard_res");
+
+    // Chained `as` patterns (`x as y`, `_ as y`, `(1 as a) as b`).
+    execute(
+        """
+        match 1:
+          case (1 as a) as b:
+            r1 = a + b
+        match 7:
+          case _ as c:
+            r2 = c
+        match 9:
+          case d as e:
+            r3 = d * 10 + e
+        """);
+    assertVariableValue(2, "r1");
+    assertVariableValue(7, "r2");
+    assertVariableValue(99, "r3");
+  }
+
+  @Test
+  public void matchControlFlowScopingAndSoftKeywords() throws Exception {
+    // break / continue in loop, nested match, try/finally, global/nonlocal, generator yield.
+    execute(
+        """
+        results = []
+        for i in range(6):
+          match i:
+            case 0:
+              continue
+            case 4:
+              break
+            case n:
+              match n % 2:
+                case 0:
+                  results.append(f"even:{n}")
+                case _:
+                  results.append(f"odd:{n}")
+
+        def fail_guard():
+          raise Exception("guard boom")
+
+        caught = False
+        cleaned = False
+        try:
+          match 1:
+            case 1 if fail_guard():
+              pass
+        except Exception:
+          caught = True
+        finally:
+          cleaned = True
+
+        g_bound = 0
+        def outer():
+          nl_bound = 0
+          def inner(v):
+            global g_bound
+            nonlocal nl_bound
+            match v:
+              case 1 as g_bound:
+                pass
+              case 2 as nl_bound:
+                pass
+          inner(1)
+          inner(2)
+          return nl_bound
+
+        nl_result = outer()
+
+        def gen(items):
+          for item in items:
+            match item:
+              case "skip":
+                continue
+              case val:
+                yield val * 2
+
+        gen_out = list(gen([1, "skip", 3]))
+
+        # Soft keywords still work as ordinary identifiers.
+        def match_fn(match, case):
+          return match + case
+        soft_val = match_fn(10, 20)
+        match = 3
+        case = 4
+        soft_sum = match + case
+        """);
+    assertVariableValue(new Script.PyjList(List.of("odd:1", "even:2", "odd:3")), "results");
+    assertVariableValue(true, "caught");
+    assertVariableValue(true, "cleaned");
+    assertVariableValue(1, "g_bound");
+    assertVariableValue(2, "nl_result");
+    assertVariableValue(new Script.PyjList(List.of(2, 6)), "gen_out");
+    assertVariableValue(30, "soft_val");
+    assertVariableValue(7, "soft_sum");
+  }
+
+  @Test
+  public void matchValidationErrors() {
+    assertThrows(
+        Script.ParseException.class,
+        () ->
+            execute(
+                """
+                match 1:
+                  case 1 | x:
+                    pass
+                """));
+    assertThrows(
+        Script.ParseException.class,
+        () ->
+            execute(
+                """
+                match 1:
+                  case (1 as x) | (2 as y):
+                    pass
+                """));
+    assertThrows(
+        Script.ParseException.class,
+        () ->
+            execute(
+                """
+                match 1:
+                  case _ | 1:
+                    pass
+                """));
+    assertThrows(
+        Script.ParseException.class,
+        () ->
+            execute(
+                """
+                match 1:
+                  case x | 1:
+                    pass
+                """));
+    assertThrows(
+        Script.ParseException.class,
+        () ->
+            execute(
+                """
+                match 1:
+                  case (1 | _) | 2:
+                    pass
+                """));
+    assertThrows(
+        Script.ParseException.class,
+        () ->
+            execute(
+                """
+                match 1:
+                  case (1 as x) as x:
+                    pass
+                """));
+  }
+
   private Object getVariable(String variableName) {
     return getVariable(Object.class, variableName);
   }

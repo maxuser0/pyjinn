@@ -103,7 +103,221 @@ class PythonJsonVisitor extends PythonParserBaseVisitor<JsonElement> {
     if (ctx.with_stmt() != null) {
       return visitWith_stmt(ctx.with_stmt());
     }
+    if (ctx.match_stmt() != null) {
+      return visitMatch_stmt(ctx.match_stmt());
+    }
     return new JsonObject();
+  }
+
+  @Override
+  public JsonElement visitMatch_stmt(PythonParser.Match_stmtContext ctx) {
+    var node = createNode(ctx, "Match");
+    node.add("subject", visitSubject_expr(ctx.subject_expr()));
+    var cases = new JsonArray();
+    for (var caseBlock : ctx.case_block()) {
+      cases.add(visitCase_block(caseBlock));
+    }
+    node.add("cases", cases);
+    return node;
+  }
+
+  @Override
+  public JsonElement visitSubject_expr(PythonParser.Subject_exprContext ctx) {
+    if (ctx.named_expression() != null) {
+      return visitNamed_expression(ctx.named_expression());
+    }
+    var tuple = createNode(ctx, "Tuple");
+    var elts = new JsonArray();
+    elts.add(visitStar_named_expression(ctx.star_named_expression()));
+    if (ctx.star_named_expressions() != null) {
+      elts.addAll(visitStar_named_expressions(ctx.star_named_expressions()).getAsJsonArray());
+    }
+    tuple.add("elts", elts);
+    return tuple;
+  }
+
+  @Override
+  public JsonElement visitCase_block(PythonParser.Case_blockContext ctx) {
+    var node = createNode("match_case");
+    node.add("pattern", visitPatterns(ctx.patterns()));
+    if (ctx.guard() != null) {
+      node.add("guard", visitGuard(ctx.guard()));
+    } else {
+      node.add("guard", JsonNull.INSTANCE);
+    }
+    node.add("body", visitBlock(ctx.block()));
+    return node;
+  }
+
+  @Override
+  public JsonElement visitGuard(PythonParser.GuardContext ctx) {
+    return visitNamed_expression(ctx.named_expression());
+  }
+
+  @Override
+  public JsonElement visitPatterns(PythonParser.PatternsContext ctx) {
+    if (ctx.pattern() != null) {
+      return visitPattern(ctx.pattern());
+    }
+    throw new UnsupportedOperationException(
+        "Sequence patterns are not supported yet (line %d)".formatted(ctx.start.getLine()));
+  }
+
+  @Override
+  public JsonElement visitPattern(PythonParser.PatternContext ctx) {
+    if (ctx.as_pattern() != null) {
+      return visitAs_pattern(ctx.as_pattern());
+    }
+    return visitOr_pattern(ctx.or_pattern());
+  }
+
+  @Override
+  public JsonElement visitAs_pattern(PythonParser.As_patternContext ctx) {
+    var node = createNode(ctx, "MatchAs");
+    node.add("pattern", visitOr_pattern(ctx.or_pattern()));
+    node.addProperty("name", ctx.pattern_capture_target().getText());
+    return node;
+  }
+
+  @Override
+  public JsonElement visitOr_pattern(PythonParser.Or_patternContext ctx) {
+    var closedPatterns = ctx.closed_pattern();
+    if (closedPatterns.size() == 1) {
+      return visitClosed_pattern(closedPatterns.get(0));
+    }
+    var node = createNode(ctx, "MatchOr");
+    var patterns = new JsonArray();
+    for (var cp : closedPatterns) {
+      patterns.add(visitClosed_pattern(cp));
+    }
+    node.add("patterns", patterns);
+    return node;
+  }
+
+  @Override
+  public JsonElement visitClosed_pattern(PythonParser.Closed_patternContext ctx) {
+    if (ctx.literal_pattern() != null) {
+      return visitLiteral_pattern(ctx.literal_pattern());
+    }
+    if (ctx.capture_pattern() != null) {
+      return visitCapture_pattern(ctx.capture_pattern());
+    }
+    if (ctx.wildcard_pattern() != null) {
+      return visitWildcard_pattern(ctx.wildcard_pattern());
+    }
+    if (ctx.value_pattern() != null) {
+      return visitValue_pattern(ctx.value_pattern());
+    }
+    if (ctx.group_pattern() != null) {
+      return visitGroup_pattern(ctx.group_pattern());
+    }
+    if (ctx.sequence_pattern() != null) {
+      throw new UnsupportedOperationException(
+          "Sequence patterns are not supported yet (line %d)".formatted(ctx.start.getLine()));
+    }
+    if (ctx.mapping_pattern() != null) {
+      throw new UnsupportedOperationException(
+          "Mapping patterns are not supported yet (line %d)".formatted(ctx.start.getLine()));
+    }
+    if (ctx.class_pattern() != null) {
+      throw new UnsupportedOperationException(
+          "Class patterns are not supported yet (line %d)".formatted(ctx.start.getLine()));
+    }
+    return defaultResult(ctx);
+  }
+
+  @Override
+  public JsonElement visitGroup_pattern(PythonParser.Group_patternContext ctx) {
+    return visitPattern(ctx.pattern());
+  }
+
+  @Override
+  public JsonElement visitCapture_pattern(PythonParser.Capture_patternContext ctx) {
+    var node = createNode(ctx, "MatchAs");
+    node.add("pattern", JsonNull.INSTANCE);
+    node.addProperty("name", ctx.pattern_capture_target().getText());
+    return node;
+  }
+
+  @Override
+  public JsonElement visitWildcard_pattern(PythonParser.Wildcard_patternContext ctx) {
+    var node = createNode(ctx, "MatchAs");
+    node.add("pattern", JsonNull.INSTANCE);
+    node.add("name", JsonNull.INSTANCE);
+    return node;
+  }
+
+  @Override
+  public JsonElement visitLiteral_pattern(PythonParser.Literal_patternContext ctx) {
+    if (ctx.NONE() != null) {
+      var node = createNode(ctx, "MatchSingleton");
+      node.add("value", JsonNull.INSTANCE);
+      return node;
+    }
+    if (ctx.TRUE() != null) {
+      var node = createNode(ctx, "MatchSingleton");
+      node.addProperty("value", true);
+      return node;
+    }
+    if (ctx.FALSE() != null) {
+      var node = createNode(ctx, "MatchSingleton");
+      node.addProperty("value", false);
+      return node;
+    }
+    if (ctx.signed_number() != null) {
+      var node = createNode(ctx, "MatchValue");
+      node.add("value", visitSigned_number(ctx.signed_number()));
+      return node;
+    }
+    if (ctx.strings() != null) {
+      if (!ctx.strings().fstring().isEmpty()) {
+        throw new IllegalArgumentException(
+            "f-strings are not allowed in match patterns (line %d)".formatted(ctx.start.getLine()));
+      }
+      var strNode = visitStrings(ctx.strings()).getAsJsonObject();
+      addLinenoIfAbsent(strNode, ctx.strings());
+      var node = createNode(ctx, "MatchValue");
+      node.add("value", strNode);
+      return node;
+    }
+    if (ctx.complex_number() != null) {
+      throw new UnsupportedOperationException(
+          "Complex number patterns are not supported (line %d)".formatted(ctx.start.getLine()));
+    }
+    return defaultResult(ctx);
+  }
+
+  @Override
+  public JsonElement visitSigned_number(PythonParser.Signed_numberContext ctx) {
+    var numberNode = createNumberConstant(ctx, ctx.NUMBER().getText());
+    if (ctx.MINUS() != null) {
+      var unaryOp = createNode(ctx, "UnaryOp");
+      unaryOp.add("op", createOp("USub"));
+      unaryOp.add("operand", numberNode);
+      return unaryOp;
+    }
+    return numberNode;
+  }
+
+  @Override
+  public JsonElement visitValue_pattern(PythonParser.Value_patternContext ctx) {
+    var node = createNode(ctx, "MatchValue");
+    node.add("value", visitAttr(ctx.attr()));
+    return node;
+  }
+
+  @Override
+  public JsonElement visitAttr(PythonParser.AttrContext ctx) {
+    var names = ctx.NAME();
+    JsonObject expr = createNode(ctx, "Name");
+    expr.addProperty("id", names.get(0).getText());
+    for (int i = 1; i < names.size(); ++i) {
+      var attr = createNode(ctx, "Attribute");
+      attr.add("value", expr);
+      attr.addProperty("attr", names.get(i).getText());
+      expr = attr;
+    }
+    return expr;
   }
 
   @Override
@@ -1302,21 +1516,7 @@ class PythonJsonVisitor extends PythonParserBaseVisitor<JsonElement> {
       name.addProperty("id", ctx.NAME().getText());
       return name;
     } else if (ctx.NUMBER() != null) {
-      var number = createNode(ctx, "Constant");
-      String numberText = ctx.NUMBER().getText();
-      switch (NumberParser.getFormat(numberText)) {
-        case INT:
-          number.addProperty("value", NumberParser.parseAsLong(numberText));
-          number.addProperty("typename", "int");
-          break;
-        case FLOAT:
-          number.addProperty("value", Double.parseDouble(numberText));
-          number.addProperty("typename", "float");
-          break;
-        default:
-          throw new NumberFormatException("Unable to parse numeric literal: " + numberText);
-      }
-      return number;
+      return createNumberConstant(ctx, ctx.NUMBER().getText());
     } else if (ctx.strings() != null) {
       return visitStrings(ctx.strings());
     } else if (ctx.TRUE() != null) {
@@ -1548,6 +1748,23 @@ class PythonJsonVisitor extends PythonParserBaseVisitor<JsonElement> {
     var joinedStr = createNode(ctx, "JoinedStr");
     joinedStr.add("values", joinedStrValues);
     return joinedStr;
+  }
+
+  private JsonObject createNumberConstant(ParserRuleContext ctx, String numberText) {
+    var number = createNode(ctx, "Constant");
+    switch (NumberParser.getFormat(numberText)) {
+      case INT:
+        number.addProperty("value", NumberParser.parseAsLong(numberText));
+        number.addProperty("typename", "int");
+        break;
+      case FLOAT:
+        number.addProperty("value", Double.parseDouble(numberText));
+        number.addProperty("typename", "float");
+        break;
+      default:
+        throw new NumberFormatException("Unable to parse numeric literal: " + numberText);
+    }
+    return number;
   }
 
   private static JsonObject createConstantStringNode(String str) {
