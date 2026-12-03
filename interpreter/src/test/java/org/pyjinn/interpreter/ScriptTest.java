@@ -5,6 +5,8 @@ package org.pyjinn.interpreter;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
 import java.util.List;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
@@ -5183,6 +5185,251 @@ public class ScriptTest {
     assertEquals("A-B4-C-99", getVariable("r5"));
   }
 
+  @Test
+  public void sliceStepForBuiltInSequences() throws Exception {
+    execute(
+        """
+        Integer = JavaClass("java.lang.Integer")
+
+        lst = [0, 1, 2, 3, 4, 5]
+        l_step2 = lst[::2]
+        l_sub_step2 = lst[1:5:2]
+        l_rev = lst[::-1]
+        l_rev2 = lst[::-2]
+        l_rev_bounds = lst[4:1:-1]
+        l_rev_bounds2 = lst[4:0:-2]
+        l_rev_zero = lst[0::-1]
+        l_clamped = lst[-100:100:2]
+        l_clamped_rev = lst[100:-100:-2]
+        l_empty_fwd = lst[4:1:1]
+        l_empty_rev = lst[1:4:-1]
+        l_big_step = lst[1:5:10]
+        l_of_empty = [][::-1]
+
+        t = (10, 20, 30, 40, 50)
+        t_step2 = t[::2]
+        t_rev = t[::-1]
+        t_rev2 = t[3:0:-2]
+        t_empty = t[1:3:-1]
+        t_of_empty = ()[::-1]
+
+        s = "abcdef"
+        s_step2 = s[::2]
+        s_sub_step2 = s[1:5:2]
+        s_rev = s[::-1]
+        s_rev2 = s[::-2]
+        s_rev_bounds = s[4:1:-1]
+        s_empty = s[3:1]
+        s_empty_rev = s[1:3:-1]
+        s_of_empty = ""[::-1]
+
+        jl = JavaList([10, 20, 30, 40, 50])
+        jl_step2 = jl[::2]
+        jl_rev = jl[::-1]
+        jl_rev2 = jl[4:0:-2]
+        jl_empty = jl[3:1]
+
+        obj_arr = JavaArray(("a", "b", "c", "d", "e"))
+        obj_step2 = obj_arr[::2]
+        obj_rev = obj_arr[::-1]
+        obj_empty = obj_arr[3:1]
+
+        int_arr = JavaArray((10, 20, 30, 40, 50), Integer.TYPE)
+        int_step2 = int_arr[1::2]
+        int_rev = int_arr[::-1]
+        int_rev2 = int_arr[4:1:-2]
+        int_empty = int_arr[1:3:-1]
+        """);
+
+    assertEquals(List.of(0, 2, 4), getVariable(Script.PyjList.class, "l_step2").getJavaList());
+    assertEquals(List.of(1, 3), getVariable(Script.PyjList.class, "l_sub_step2").getJavaList());
+    assertEquals(
+        List.of(5, 4, 3, 2, 1, 0), getVariable(Script.PyjList.class, "l_rev").getJavaList());
+    assertEquals(List.of(5, 3, 1), getVariable(Script.PyjList.class, "l_rev2").getJavaList());
+    assertEquals(List.of(4, 3, 2), getVariable(Script.PyjList.class, "l_rev_bounds").getJavaList());
+    assertEquals(List.of(4, 2), getVariable(Script.PyjList.class, "l_rev_bounds2").getJavaList());
+    assertEquals(List.of(0), getVariable(Script.PyjList.class, "l_rev_zero").getJavaList());
+    assertEquals(List.of(0, 2, 4), getVariable(Script.PyjList.class, "l_clamped").getJavaList());
+    assertEquals(
+        List.of(5, 3, 1), getVariable(Script.PyjList.class, "l_clamped_rev").getJavaList());
+    assertEquals(List.of(), getVariable(Script.PyjList.class, "l_empty_fwd").getJavaList());
+    assertEquals(List.of(), getVariable(Script.PyjList.class, "l_empty_rev").getJavaList());
+    assertEquals(List.of(1), getVariable(Script.PyjList.class, "l_big_step").getJavaList());
+    assertEquals(List.of(), getVariable(Script.PyjList.class, "l_of_empty").getJavaList());
+
+    assertEquals(Script.PyjTuple.of(10, 30, 50), getVariable("t_step2"));
+    assertEquals(Script.PyjTuple.of(50, 40, 30, 20, 10), getVariable("t_rev"));
+    assertEquals(Script.PyjTuple.of(40, 20), getVariable("t_rev2"));
+    assertEquals(Script.PyjTuple.of(), getVariable("t_empty"));
+    assertEquals(Script.PyjTuple.of(), getVariable("t_of_empty"));
+
+    assertEquals("ace", getVariable("s_step2"));
+    assertEquals("bd", getVariable("s_sub_step2"));
+    assertEquals("fedcba", getVariable("s_rev"));
+    assertEquals("fdb", getVariable("s_rev2"));
+    assertEquals("edc", getVariable("s_rev_bounds"));
+    assertEquals("", getVariable("s_empty"));
+    assertEquals("", getVariable("s_empty_rev"));
+    assertEquals("", getVariable("s_of_empty"));
+
+    assertEquals(List.of(10, 30, 50), getVariable(List.class, "jl_step2"));
+    assertEquals(List.of(50, 40, 30, 20, 10), getVariable(List.class, "jl_rev"));
+    assertEquals(List.of(50, 30), getVariable(List.class, "jl_rev2"));
+    assertEquals(List.of(), getVariable(List.class, "jl_empty"));
+
+    assertArrayEquals(new Object[] {"a", "c", "e"}, getVariable(Object[].class, "obj_step2"));
+    assertArrayEquals(
+        new Object[] {"e", "d", "c", "b", "a"}, getVariable(Object[].class, "obj_rev"));
+    assertArrayEquals(new Object[] {}, getVariable(Object[].class, "obj_empty"));
+
+    assertArrayEquals(new int[] {20, 40}, getVariable(int[].class, "int_step2"));
+    assertArrayEquals(new int[] {50, 40, 30, 20, 10}, getVariable(int[].class, "int_rev"));
+    assertArrayEquals(new int[] {50, 30}, getVariable(int[].class, "int_rev2"));
+    assertArrayEquals(new int[] {}, getVariable(int[].class, "int_empty"));
+
+    var jsonArray = JsonParser.parseString("[10, 20, 30, 40, 50]").getAsJsonArray();
+    var jsonSliced =
+        (List<?>)
+            Script.ArrayIndex.getItem(jsonArray, new Script.Slice(4, 0, -2));
+    assertEquals(
+        List.of(50, 30),
+        jsonSliced.stream().map(e -> ((JsonElement) e).getAsInt()).toList());
+  }
+
+  @Test
+  public void sliceStepAssignmentAndDeletion() throws Exception {
+    execute(
+        """
+        LinkedList = JavaClass("java.util.LinkedList")
+
+        a = [0, 1, 2, 3, 4]
+        a[::2] = [10, 20, 30]
+
+        b = [0, 1, 2, 3, 4]
+        b[4:1:-2] = (88, 99)
+
+        c = [0, 1, 2, 3, 4]
+        c[::-1] = c
+
+        d = [0, 1, 2, 3, 4]
+        d[1:3] = d
+
+        e = [0, 1, 2, 3, 4]
+        e[3:1] = [99]
+
+        f = [0, 1, 2, 3, 4]
+        f[1:4:1] = [99]
+
+        g = [0, 1, 2, 3, 4]
+        g[0:0:2] = []
+
+        jl = JavaList([0, 1, 2, 3, 4])
+        jl[::-2] = [50, 30, 10]
+
+        del_pos = [0, 1, 2, 3, 4, 5]
+        del del_pos[::2]
+
+        del_neg = [0, 1, 2, 3, 4, 5]
+        del del_neg[4:0:-2]
+
+        del_rev1 = [0, 1, 2, 3, 4]
+        del del_rev1[3:1:-1]
+
+        del_single = [0, 1, 2, 3, 4]
+        del del_single[1:4:10]
+
+        del_empty = [0, 1, 2, 3, 4]
+        del del_empty[3:1]
+        del del_empty[1:3:-1]
+
+        del_jl = JavaList([0, 1, 2, 3, 4, 5])
+        del del_jl[::-2]
+
+        del_ll = LinkedList(JavaList([0, 1, 2, 3, 4, 5]))
+        del del_ll[::2]
+        """);
+
+    assertEquals(List.of(10, 1, 20, 3, 30), getVariable(Script.PyjList.class, "a").getJavaList());
+    assertEquals(List.of(0, 1, 99, 3, 88), getVariable(Script.PyjList.class, "b").getJavaList());
+    assertEquals(List.of(4, 3, 2, 1, 0), getVariable(Script.PyjList.class, "c").getJavaList());
+    assertEquals(
+        List.of(0, 0, 1, 2, 3, 4, 3, 4), getVariable(Script.PyjList.class, "d").getJavaList());
+    assertEquals(List.of(0, 1, 2, 99, 3, 4), getVariable(Script.PyjList.class, "e").getJavaList());
+    assertEquals(List.of(0, 99, 4), getVariable(Script.PyjList.class, "f").getJavaList());
+    assertEquals(List.of(0, 1, 2, 3, 4), getVariable(Script.PyjList.class, "g").getJavaList());
+    assertEquals(List.of(10, 1, 30, 3, 50), getVariable(List.class, "jl"));
+
+    assertEquals(List.of(1, 3, 5), getVariable(Script.PyjList.class, "del_pos").getJavaList());
+    assertEquals(
+        List.of(0, 1, 3, 5), getVariable(Script.PyjList.class, "del_neg").getJavaList());
+    assertEquals(List.of(0, 1, 4), getVariable(Script.PyjList.class, "del_rev1").getJavaList());
+    assertEquals(
+        List.of(0, 2, 3, 4), getVariable(Script.PyjList.class, "del_single").getJavaList());
+    assertEquals(
+        List.of(0, 1, 2, 3, 4), getVariable(Script.PyjList.class, "del_empty").getJavaList());
+    assertEquals(List.of(0, 2, 4), getVariable(List.class, "del_jl"));
+    assertEquals(List.of(1, 3, 5), getVariable(List.class, "del_ll"));
+  }
+
+  @Test
+  public void sliceStepErrorsAndEdgeCases() throws Exception {
+    // Zero step raises an error for built-in sequences, assignment, and deletion.
+    for (String snippet :
+        List.of(
+            "x = [1, 2, 3][::0]",
+            "x = (1, 2, 3)[::0]",
+            "x = 'abc'[::0]",
+            "x = JavaList([1, 2, 3])[::0]",
+            "x = JavaArray(('a', 'b'))[::0]",
+            "x = [1, 2, 3]\nx[::0] = []",
+            "x = [1, 2, 3]\ndel x[::0]")) {
+      var ex = assertThrows(IllegalArgumentException.class, () -> execute(snippet));
+      assertTrue(
+          ex.getMessage().contains("slice step cannot be zero"),
+          "Unexpected error message for snippet `%s`: %s".formatted(snippet, ex.getMessage()));
+    }
+
+    // Extended slice assignment with mismatched size raises an error.
+    for (String snippet :
+        List.of(
+            "x = [0, 1, 2, 3, 4]\nx[::2] = [1]",
+            "x = [0, 1, 2, 3, 4]\nx[0:0:2] = [1]",
+            "x = [0, 1, 2, 3, 4]\nx[::-1] = [1, 2]")) {
+      var ex = assertThrows(IllegalArgumentException.class, () -> execute(snippet));
+      assertTrue(
+          ex.getMessage().contains("attempt to assign sequence of size"),
+          "Unexpected error message for snippet `%s`: %s".formatted(snippet, ex.getMessage()));
+    }
+
+    // Custom __getitem__ still receives Slice with step=0 without error.
+    execute(
+        """
+        class SliceRecorder:
+          def __getitem__(self, key):
+            return (key.start, key.stop, key.step)
+
+        s0 = SliceRecorder()[::0]
+        """);
+    assertEquals(Script.PyjTuple.of(null, null, 0), getVariable("s0"));
+
+    // Extreme step values do not overflow in resolveIndices / length.
+    var minStep = new Script.Slice(null, null, Integer.MIN_VALUE).resolveIndices(5);
+    assertEquals(4, minStep.start());
+    assertEquals(-1, minStep.stop());
+    assertEquals(Integer.MIN_VALUE, minStep.step());
+    assertEquals(1, minStep.length());
+
+    var maxStep = new Script.Slice(null, null, Integer.MAX_VALUE).resolveIndices(5);
+    assertEquals(0, maxStep.start());
+    assertEquals(5, maxStep.stop());
+    assertEquals(Integer.MAX_VALUE, maxStep.step());
+    assertEquals(1, maxStep.length());
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new Script.Slice(null, null, 1).resolveIndices(-1));
+  }
+
   private Object getVariable(String variableName) {
     return getVariable(Object.class, variableName);
   }
@@ -5207,9 +5454,6 @@ public class ScriptTest {
     env = script.mainModule().globals();
     return env;
   }
-
-  // TODO(maxuser): Add interpreter support for:
-  // - slice step in built-in sequence slicing: items[lower:upper:step]
 
   // TODO(maxuser): Implement parity for most common str methods
 }

@@ -40,6 +40,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.RandomAccess;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -3351,7 +3352,11 @@ public class Script {
         itemSetter.__setitem__(index, rhsValue);
         return;
       } else if (array instanceof List list) {
-        list.set(((Number) index).intValue(), rhsValue);
+        if (index instanceof Slice sliceValue) {
+          PyjList.setSlice(list, sliceValue, rhsValue);
+        } else {
+          list.set(((Number) index).intValue(), rhsValue);
+        }
         return;
       } else if (array instanceof Map map) {
         map.put(index, rhsValue);
@@ -4152,26 +4157,77 @@ public class Script {
     }
 
     public ResolvedSliceIndices resolveIndices(int sequenceLength) {
-      int normStart = start == null ? 0 : (start < 0 ? sequenceLength + start : start);
-      int normStop = stop == null ? sequenceLength : (stop < 0 ? sequenceLength + stop : stop);
-      int normStep = step == null ? 1 : step;
-      var indices = new ResolvedSliceIndices(normStart, normStop, normStep);
-      if (indices.step() != 1) {
+      if (sequenceLength < 0) {
         throw new IllegalArgumentException(
-            "Slice steps other than 1 are not supported (got step=%d)".formatted(indices.step()));
+            "length should not be negative (got %d)".formatted(sequenceLength));
       }
-      return indices;
+      int normStep = step == null ? 1 : step;
+      if (normStep == 0) {
+        throw new IllegalArgumentException("slice step cannot be zero");
+      }
+      int defaultStart = normStep > 0 ? 0 : sequenceLength - 1;
+      int defaultStop = normStep > 0 ? sequenceLength : -1;
+      int lower = normStep > 0 ? 0 : -1;
+      int upper = normStep > 0 ? sequenceLength : sequenceLength - 1;
+      int normStart = normalizeIndex(start, defaultStart, sequenceLength, lower, upper);
+      int normStop = normalizeIndex(stop, defaultStop, sequenceLength, lower, upper);
+      return new ResolvedSliceIndices(normStart, normStop, normStep);
+    }
+
+    private static int normalizeIndex(
+        Integer index, int defaultIndex, int sequenceLength, int lower, int upper) {
+      if (index == null) {
+        return defaultIndex;
+      }
+      int resolved = index < 0 ? sequenceLength + index : index;
+      if (resolved < lower) {
+        return lower;
+      } else if (resolved > upper) {
+        return upper;
+      }
+      return resolved;
     }
 
     public static int resolveIndex(int i, int length) {
       return i < 0 ? length + i : i;
     }
+
+    static <T> ArrayList<T> sliceList(List<T> list, ResolvedSliceIndices slice) {
+      int len = slice.length();
+      var result = new ArrayList<T>(len);
+      if (slice.step() == 1) {
+        if (len > 0) {
+          result.addAll(list.subList(slice.start(), slice.stop()));
+        }
+      } else {
+        for (int k = 0, i = slice.start(); k < len; ++k, i += slice.step()) {
+          result.add(list.get(i));
+        }
+      }
+      return result;
+    }
   }
 
-  /** Slice indices resolved for a particular length sequence to avoid negative or empty values. */
+  /** Slice indices resolved for a particular length sequence. */
   public record ResolvedSliceIndices(int start, int stop, int step) {
+    public ResolvedSliceIndices {
+      if (step == 0) {
+        throw new IllegalArgumentException("slice step cannot be zero");
+      }
+    }
+
     public int length() {
-      return stop - start;
+      if (step > 0) {
+        if (start >= stop) {
+          return 0;
+        }
+        return (int) (((long) stop - start - 1) / step + 1);
+      } else {
+        if (start <= stop) {
+          return 0;
+        }
+        return (int) (((long) start - stop - 1) / -(long) step + 1);
+      }
     }
   }
 
@@ -4187,9 +4243,17 @@ public class Script {
       } else if (arrayValue.getClass().isArray()) {
         if (indexValue instanceof Slice sliceValue) {
           var slice = sliceValue.resolveIndices(Array.getLength(arrayValue));
-          Object copiedArray =
-              Array.newInstance(arrayValue.getClass().getComponentType(), slice.length());
-          System.arraycopy(arrayValue, slice.start(), copiedArray, 0, slice.length());
+          int len = slice.length();
+          Object copiedArray = Array.newInstance(arrayValue.getClass().getComponentType(), len);
+          if (slice.step() == 1) {
+            if (len > 0) {
+              System.arraycopy(arrayValue, slice.start(), copiedArray, 0, len);
+            }
+          } else {
+            for (int k = 0, i = slice.start(); k < len; ++k, i += slice.step()) {
+              Array.set(copiedArray, k, Array.get(arrayValue, i));
+            }
+          }
           return copiedArray;
         } else {
           int intKey =
@@ -4199,7 +4263,7 @@ public class Script {
       } else if (arrayValue instanceof List list) {
         if (indexValue instanceof Slice sliceValue) {
           var slice = sliceValue.resolveIndices(list.size());
-          return list.subList(slice.start(), slice.stop());
+          return Slice.sliceList(list, slice);
         } else {
           int intKey = Slice.resolveIndex(((Number) indexValue).intValue(), list.size());
           return list.get(intKey);
@@ -4209,7 +4273,18 @@ public class Script {
       } else if (arrayValue instanceof String string) {
         if (indexValue instanceof Slice sliceValue) {
           var slice = sliceValue.resolveIndices(string.length());
-          return string.substring(slice.start(), slice.stop());
+          int len = slice.length();
+          if (len == 0) {
+            return "";
+          } else if (slice.step() == 1) {
+            return string.substring(slice.start(), slice.stop());
+          } else {
+            var sb = new StringBuilder(len);
+            for (int k = 0, i = slice.start(); k < len; ++k, i += slice.step()) {
+              sb.append(string.charAt(i));
+            }
+            return sb.toString();
+          }
         } else {
           return String.valueOf(
               string.charAt(Slice.resolveIndex((Integer) indexValue, string.length())));
@@ -4218,7 +4293,7 @@ public class Script {
         if (indexValue instanceof Slice sliceValue) {
           var list = jsonArray.asList();
           var slice = sliceValue.resolveIndices(list.size());
-          return list.subList(slice.start(), slice.stop());
+          return Slice.sliceList(list, slice);
         } else {
           int intKey = Slice.resolveIndex(((Number) indexValue).intValue(), jsonArray.size());
           return unboxJsonPrimitive(jsonArray.get(intKey));
@@ -5000,11 +5075,57 @@ public class Script {
       if (key instanceof Integer i) {
         list.remove((int) i); // cast to int for remove(int) instead of remove(Object)
       } else if (key instanceof Slice slice) {
-        var indices = slice.resolveIndices(list.size());
-        list.subList(indices.start(), indices.stop()).clear();
+        deleteSlice(list, slice.resolveIndices(list.size()));
       } else {
         throw new IllegalArgumentException(
             "Expected del subscript to be int or slice but got " + getSimpleTypeName(key));
+      }
+    }
+
+    private static <T> void deleteSlice(List<T> list, ResolvedSliceIndices indices) {
+      int len = indices.length();
+      if (len == 0) {
+        return;
+      }
+      if (indices.step() == 1) {
+        list.subList(indices.start(), indices.stop()).clear();
+      } else if (indices.step() == -1) {
+        list.subList(indices.stop() + 1, indices.start() + 1).clear();
+      } else if (len == 1) {
+        list.remove(indices.start());
+      } else {
+        int stride = indices.step() > 0 ? indices.step() : -indices.step();
+        int first =
+            indices.step() > 0 ? indices.start() : indices.start() + (len - 1) * indices.step();
+        if (list instanceof RandomAccess) {
+          int nextDelete = first;
+          int deleted = 0;
+          int write = first;
+          int size = list.size();
+          for (int read = first; read < size; ++read) {
+            if (deleted < len && read == nextDelete) {
+              ++deleted;
+              nextDelete += stride;
+            } else {
+              list.set(write++, list.get(read));
+            }
+          }
+          list.subList(write, size).clear();
+        } else {
+          var iter = list.listIterator(first);
+          int index = first;
+          int nextDelete = first;
+          int deleted = 0;
+          while (iter.hasNext() && deleted < len) {
+            iter.next();
+            if (index == nextDelete) {
+              iter.remove();
+              ++deleted;
+              nextDelete += stride;
+            }
+            ++index;
+          }
+        }
       }
     }
 
@@ -5040,8 +5161,7 @@ public class Script {
         return list.get(Slice.resolveIndex(i, __len__()));
       } else if (key instanceof Slice sliceValue) {
         var slice = sliceValue.resolveIndices(list.size());
-        // TODO(maxuser): SliceValue.step not supported.
-        return new PyjList(new ArrayList<>(list.subList(slice.start(), slice.stop())));
+        return new PyjList(Slice.sliceList(list, slice));
       }
       throw new IllegalArgumentException(
           String.format(
@@ -5057,26 +5177,48 @@ public class Script {
       }
 
       if (key instanceof Slice sliceValue) {
-        var slice = sliceValue.resolveIndices(list.size());
-        // TODO(maxuser): SliceValue.step not supported.
-        list.subList(slice.start(), slice.stop()).clear();
-        if (value instanceof Collection<?> collection) {
-          list.addAll(slice.start(), collection);
-        } else if (value instanceof PyjList pyjList) {
-          list.addAll(slice.start(), pyjList.getJavaList());
-        } else {
-          var sliceList = new ArrayList<Object>();
-          for (var item : getIterable(value)) {
-            sliceList.add(item);
-          }
-          list.addAll(slice.start(), sliceList);
-        }
+        setSlice(list, sliceValue, value);
         return;
       }
 
       throw new IllegalArgumentException(
           String.format(
               "list indices must be integers or slices, not %s (%s)", getSimpleTypeName(key), key));
+    }
+
+    static void setSlice(List<Object> list, Slice sliceValue, Object value) {
+      var slice = sliceValue.resolveIndices(list.size());
+      var items = snapshotIterable(value);
+      int len = slice.length();
+      if (slice.step() == 1) {
+        if (len > 0) {
+          list.subList(slice.start(), slice.stop()).clear();
+        }
+        list.addAll(slice.start(), items);
+      } else {
+        if (items.size() != len) {
+          throw new IllegalArgumentException(
+              "attempt to assign sequence of size %d to extended slice of size %d"
+                  .formatted(items.size(), len));
+        }
+        for (int k = 0, i = slice.start(); k < len; ++k, i += slice.step()) {
+          list.set(i, items.get(k));
+        }
+      }
+    }
+
+    private static ArrayList<Object> snapshotIterable(Object value) {
+      if (value instanceof Collection<?> collection) {
+        return new ArrayList<>(collection);
+      } else if (value instanceof PyjList pyjList) {
+        return new ArrayList<>(pyjList.getJavaList());
+      } else {
+        var sliceList = new ArrayList<Object>();
+        for (var item : getIterable(value)) {
+          sliceList.add(item);
+        }
+        return sliceList;
+      }
     }
 
     public void append(Object object) {
@@ -5547,8 +5689,18 @@ public class Script {
         return array[i];
       } else if (key instanceof Slice sliceValue) {
         var slice = sliceValue.resolveIndices(array.length);
-        // TODO(maxuser): SliceValue.step not supported.
-        return new PyjTuple(Arrays.copyOfRange(array, slice.start(), slice.stop()));
+        int len = slice.length();
+        if (len == 0) {
+          return new PyjTuple(EMPTY_ARRAY);
+        } else if (slice.step() == 1) {
+          return new PyjTuple(Arrays.copyOfRange(array, slice.start(), slice.stop()));
+        } else {
+          var result = new Object[len];
+          for (int k = 0, i = slice.start(); k < len; ++k, i += slice.step()) {
+            result[k] = array[i];
+          }
+          return new PyjTuple(result);
+        }
       }
       throw new IllegalArgumentException(
           String.format(
