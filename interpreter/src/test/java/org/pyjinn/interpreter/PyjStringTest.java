@@ -758,6 +758,132 @@ public class PyjStringTest {
   }
 
   @Test
+  public void swapcaseAndExpandtabs() throws Exception {
+    execute(
+        """
+        s1 = ''.swapcase()
+        s2 = 'Hello World 123!'.swapcase()
+        s3 = 'ÉcOlE'.swapcase()
+
+        e1 = '01\\t012\\t0123\\t01234'.expandtabs()
+        e2 = '01\\t012\\t0123\\t01234'.expandtabs(4)
+        e3 = 'a\\tb\\nc\\td\\r\\ne\\tf'.expandtabs(4)
+        e4 = 'a\\tb'.expandtabs(0)
+        e5 = 'a\\tb'.expandtabs(-2)
+        e6 = 'a\\tb'.expandtabs(tabsize=4)
+        e7 = ''.expandtabs()
+        """);
+
+    assertEquals("", getVariable("s1"));
+    assertEquals("hELLO wORLD 123!", getVariable("s2"));
+    assertEquals("éCoLe", getVariable("s3"));
+
+    assertEquals("01      012     0123    01234", getVariable("e1"));
+    assertEquals("01  012 0123    01234", getVariable("e2"));
+    assertEquals("a   b\nc   d\r\ne   f", getVariable("e3"));
+    assertEquals("ab", getVariable("e4"));
+    assertEquals("ab", getVariable("e5"));
+    assertEquals("a   b", getVariable("e6"));
+    assertEquals("", getVariable("e7"));
+
+    assertThrows(IllegalArgumentException.class, () -> execute("'a'.swapcase(1)"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'a\\tb'.expandtabs('4')"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'a\\tb'.expandtabs(bad=4)"));
+  }
+
+  @Test
+  public void additionalCharacterPredicates() throws Exception {
+    execute(
+        """
+        asc1 = ''.isascii()
+        asc2 = 'abc123! \\n\\u007f'.isascii()
+        asc3 = '\\u0080'.isascii()
+        asc4 = 'café'.isascii()
+
+        dec1 = ''.isdecimal()
+        dec2 = '123'.isdecimal()
+        dec3 = '\\u0660\\u0661\\u0662'.isdecimal()
+        dec4 = '\\u00b2'.isdecimal()
+        dec5 = '\\u00bd'.isdecimal()
+        dec6 = '12a'.isdecimal()
+
+        num1 = ''.isnumeric()
+        num2 = '123'.isnumeric()
+        num3 = '\\u0660\\u0661\\u0662'.isnumeric()
+        num4 = '\\u00b2'.isnumeric()
+        num5 = '\\u00bd'.isnumeric()
+        num6 = '\\u2163'.isnumeric()
+        num7 = 'A'.isnumeric()
+
+        tit1 = ''.istitle()
+        tit2 = 'Hello World'.istitle()
+        tit3 = 'Hello world'.istitle()
+        tit4 = 'HELLO'.istitle()
+        tit5 = '123'.istitle()
+        tit6 = '123Abc'.istitle()
+        tit7 = "They'Re Bill'S".istitle()
+        tit8 = 'Foo_Bar'.istitle()
+        tit9 = 'A'.istitle()
+        tit10 = 'a'.istitle()
+
+        pr1 = ''.isprintable()
+        pr2 = 'abc 123!'.isprintable()
+        pr3 = ' '.isprintable()
+        pr4 = 'café'.isprintable()
+        pr5 = '\\t'.isprintable()
+        pr6 = '\\n'.isprintable()
+        pr7 = '\\u0000'.isprintable()
+        pr8 = '\\u00a0'.isprintable()
+        """);
+
+    assertEquals(true, getVariable("asc1"));
+    assertEquals(true, getVariable("asc2"));
+    assertEquals(false, getVariable("asc3"));
+    assertEquals(false, getVariable("asc4"));
+
+    assertEquals(false, getVariable("dec1"));
+    assertEquals(true, getVariable("dec2"));
+    assertEquals(true, getVariable("dec3"));
+    assertEquals(false, getVariable("dec4"));
+    assertEquals(false, getVariable("dec5"));
+    assertEquals(false, getVariable("dec6"));
+
+    assertEquals(false, getVariable("num1"));
+    assertEquals(true, getVariable("num2"));
+    assertEquals(true, getVariable("num3"));
+    assertEquals(true, getVariable("num4"));
+    assertEquals(true, getVariable("num5"));
+    assertEquals(true, getVariable("num6"));
+    assertEquals(false, getVariable("num7"));
+
+    assertEquals(false, getVariable("tit1"));
+    assertEquals(true, getVariable("tit2"));
+    assertEquals(false, getVariable("tit3"));
+    assertEquals(false, getVariable("tit4"));
+    assertEquals(false, getVariable("tit5"));
+    assertEquals(true, getVariable("tit6"));
+    assertEquals(true, getVariable("tit7"));
+    assertEquals(true, getVariable("tit8"));
+    assertEquals(true, getVariable("tit9"));
+    assertEquals(false, getVariable("tit10"));
+
+    assertEquals(true, getVariable("pr1"));
+    assertEquals(true, getVariable("pr2"));
+    assertEquals(true, getVariable("pr3"));
+    assertEquals(true, getVariable("pr4"));
+    assertEquals(false, getVariable("pr5"));
+    assertEquals(false, getVariable("pr6"));
+    assertEquals(false, getVariable("pr7"));
+    assertEquals(false, getVariable("pr8"));
+
+    assertThrows(IllegalArgumentException.class, () -> execute("'a'.isascii(1)"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'1'.isdecimal(1)"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'1'.isnumeric(1)"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'A'.istitle(1)"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'a'.isprintable(1)"));
+  }
+
+  @Test
   public void javaStringFallbackStillWorks() throws Exception {
     execute(
         """

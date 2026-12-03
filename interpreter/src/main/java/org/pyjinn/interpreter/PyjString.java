@@ -50,6 +50,12 @@ public final class PyjString {
       case "title":
         return Optional.of(title(paramTypes));
 
+      case "swapcase":
+        return Optional.of(swapcase(paramTypes));
+
+      case "expandtabs":
+        return Optional.of(expandtabs(paramTypes));
+
       case "join":
         return Optional.of(join(paramTypes));
 
@@ -130,6 +136,21 @@ public final class PyjString {
 
       case "isupper":
         return Optional.of(charPredicate(paramTypes, "isupper", PyjString::isUpperImpl));
+
+      case "isascii":
+        return Optional.of(charPredicate(paramTypes, "isascii", PyjString::isAsciiImpl));
+
+      case "isdecimal":
+        return Optional.of(charPredicate(paramTypes, "isdecimal", PyjString::isDecimalImpl));
+
+      case "isnumeric":
+        return Optional.of(charPredicate(paramTypes, "isnumeric", PyjString::isNumericImpl));
+
+      case "istitle":
+        return Optional.of(charPredicate(paramTypes, "istitle", PyjString::isTitleImpl));
+
+      case "isprintable":
+        return Optional.of(charPredicate(paramTypes, "isprintable", PyjString::isPrintableImpl));
 
       case "maketrans":
         return Optional.of(maketrans(paramTypes));
@@ -304,6 +325,90 @@ public final class PyjString {
     return (env, object, params) -> {
       throw new IllegalArgumentException(
           "Expected str.title() but got (%s)".formatted(formatTypes(paramTypes)));
+    };
+  }
+
+  private static MethodInvoker swapcase(Class<?>[] paramTypes) {
+    if (paramTypes.length == 0) {
+      return (env, object, params) -> {
+        String str = (String) object;
+        var out = new StringBuilder(str.length());
+        for (int i = 0; i < str.length(); ) {
+          int cp = str.codePointAt(i);
+          if (Character.isUpperCase(cp) || Character.isTitleCase(cp)) {
+            out.appendCodePoint(Character.toLowerCase(cp));
+          } else if (Character.isLowerCase(cp)) {
+            out.appendCodePoint(Character.toUpperCase(cp));
+          } else {
+            out.appendCodePoint(cp);
+          }
+          i += Character.charCount(cp);
+        }
+        return out.toString();
+      };
+    }
+    return (env, object, params) -> {
+      throw new IllegalArgumentException(
+          "Expected str.swapcase() but got (%s)".formatted(formatTypes(paramTypes)));
+    };
+  }
+
+  private static MethodInvoker expandtabs(Class<?>[] paramTypes) {
+    boolean valid =
+        paramTypes.length == 0
+            || (paramTypes.length == 1
+                && (paramTypes[0] == Integer.class || paramTypes[0] == Script.KeywordArgs.class));
+    if (valid) {
+      return (env, object, params) -> {
+        String str = (String) object;
+        int tabsize = 8;
+        if (params.length == 1) {
+          if (params[0] instanceof Script.KeywordArgs kwargs) {
+            for (String key : kwargs.keySet()) {
+              if (!key.equals("tabsize")) {
+                throw new IllegalArgumentException(
+                    "'%s' is an invalid keyword argument for str.expandtabs()".formatted(key));
+              }
+            }
+            Object value = kwargs.get("tabsize");
+            if (value instanceof Integer i) {
+              tabsize = i;
+            } else if (value != null) {
+              throw new IllegalArgumentException(
+                  "Expected tabsize:int in str.expandtabs() but got %s"
+                      .formatted(value.getClass().getName()));
+            }
+          } else {
+            tabsize = (Integer) params[0];
+          }
+        }
+
+        var out = new StringBuilder(str.length());
+        int col = 0;
+        for (int i = 0; i < str.length(); ) {
+          int cp = str.codePointAt(i);
+          i += Character.charCount(cp);
+          if (cp == '\t') {
+            if (tabsize > 0) {
+              int spaces = tabsize - (col % tabsize);
+              out.append(" ".repeat(spaces));
+              col += spaces;
+            }
+          } else {
+            out.appendCodePoint(cp);
+            if (cp == '\n' || cp == '\r') {
+              col = 0;
+            } else {
+              col++;
+            }
+          }
+        }
+        return out.toString();
+      };
+    }
+    return (env, object, params) -> {
+      throw new IllegalArgumentException(
+          "Expected str.expandtabs(tabsize:int=8) but got (%s)".formatted(formatTypes(paramTypes)));
     };
   }
 
@@ -903,6 +1008,74 @@ public final class PyjString {
       i += Character.charCount(cp);
     }
     return hasCased;
+  }
+
+  private static boolean isAsciiImpl(String str) {
+    return str.codePoints().allMatch(cp -> cp <= 0x7F);
+  }
+
+  private static boolean isDecimalImpl(String str) {
+    return !str.isEmpty()
+        && str.codePoints().allMatch(cp -> Character.getType(cp) == Character.DECIMAL_DIGIT_NUMBER);
+  }
+
+  private static boolean isNumericImpl(String str) {
+    return !str.isEmpty()
+        && str.codePoints()
+            .allMatch(
+                cp -> {
+                  int type = Character.getType(cp);
+                  return type == Character.DECIMAL_DIGIT_NUMBER
+                      || type == Character.LETTER_NUMBER
+                      || type == Character.OTHER_NUMBER;
+                });
+  }
+
+  private static boolean isTitleImpl(String str) {
+    boolean hasCased = false;
+    boolean previousIsCased = false;
+    for (int i = 0; i < str.length(); ) {
+      int cp = str.codePointAt(i);
+      if (Character.isUpperCase(cp) || Character.isTitleCase(cp)) {
+        if (previousIsCased) {
+          return false;
+        }
+        hasCased = true;
+        previousIsCased = true;
+      } else if (Character.isLowerCase(cp)) {
+        if (!previousIsCased) {
+          return false;
+        }
+        hasCased = true;
+        previousIsCased = true;
+      } else {
+        previousIsCased = false;
+      }
+      i += Character.charCount(cp);
+    }
+    return hasCased;
+  }
+
+  private static boolean isPrintableImpl(String str) {
+    return str.codePoints()
+        .allMatch(
+            cp -> {
+              if (cp == ' ') {
+                return true;
+              }
+              return switch (Character.getType(cp)) {
+                case Character.CONTROL,
+                    Character.FORMAT,
+                    Character.SURROGATE,
+                    Character.PRIVATE_USE,
+                    Character.UNASSIGNED,
+                    Character.SPACE_SEPARATOR,
+                    Character.LINE_SEPARATOR,
+                    Character.PARAGRAPH_SEPARATOR ->
+                    false;
+                default -> true;
+              };
+            });
   }
 
   private static MethodInvoker maketrans(Class<?>[] paramTypes) {
