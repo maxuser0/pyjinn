@@ -8,9 +8,11 @@ import static java.util.stream.Collectors.joining;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
@@ -24,6 +26,9 @@ public final class PyjString {
   public static Optional<MethodInvoker> translateStringMethod(
       boolean isStaticMethod, String methodName, Class<?>[] paramTypes) {
     if (isStaticMethod) {
+      if (methodName.equals("maketrans")) {
+        return Optional.of(maketrans(paramTypes));
+      }
       return Optional.empty();
     }
     switch (methodName) {
@@ -125,6 +130,18 @@ public final class PyjString {
 
       case "isupper":
         return Optional.of(charPredicate(paramTypes, "isupper", PyjString::isUpperImpl));
+
+      case "maketrans":
+        return Optional.of(maketrans(paramTypes));
+
+      case "translate":
+        return Optional.of(translate(paramTypes));
+
+      case "format":
+        return Optional.of(format(paramTypes));
+
+      case "format_map":
+        return Optional.of(formatMap(paramTypes));
     }
     return Optional.empty();
   }
@@ -886,6 +903,827 @@ public final class PyjString {
       i += Character.charCount(cp);
     }
     return hasCased;
+  }
+
+  private static MethodInvoker maketrans(Class<?>[] paramTypes) {
+    if (paramTypes.length == 1
+        && paramTypes[0] != null
+        && (paramTypes[0] == Script.PyjDict.class || Map.class.isAssignableFrom(paramTypes[0]))) {
+      return (env, object, params) -> {
+        Map<?, ?> sourceMap =
+            params[0] instanceof Script.PyjDict dict
+                ? dict.getJavaMap()
+                : (Map<?, ?>) params[0];
+        Map<Object, Object> result = new HashMap<>();
+        for (var entry : sourceMap.entrySet()) {
+          Object key = Script.TypeChecker.unwrapJavaString(entry.getKey());
+          int codePoint;
+          if (key instanceof Integer cp) {
+            codePoint = cp;
+          } else if (key instanceof String strKey) {
+            if (strKey.codePointCount(0, strKey.length()) != 1) {
+              throw new IllegalArgumentException(
+                  "string keys in translate table must be of length 1");
+            }
+            codePoint = strKey.codePointAt(0);
+          } else {
+            throw new IllegalArgumentException(
+                "keys in translate table must be strings or integers");
+          }
+          result.put(codePoint, Script.TypeChecker.unwrapJavaString(entry.getValue()));
+        }
+        return new Script.PyjDict(result);
+      };
+    }
+
+    if ((paramTypes.length == 2 || paramTypes.length == 3)
+        && isStringType(paramTypes[0])
+        && isStringType(paramTypes[1])
+        && (paramTypes.length < 3 || isStringType(paramTypes[2]))) {
+      return (env, object, params) -> {
+        String x = unwrapString(params[0]);
+        String y = unwrapString(params[1]);
+        int[] xPoints = x.codePoints().toArray();
+        int[] yPoints = y.codePoints().toArray();
+        if (xPoints.length != yPoints.length) {
+          throw new IllegalArgumentException(
+              "the first two maketrans arguments must have equal length");
+        }
+        Map<Object, Object> result = new HashMap<>();
+        for (int i = 0; i < xPoints.length; i++) {
+          result.put(xPoints[i], yPoints[i]);
+        }
+        if (params.length == 3) {
+          String z = unwrapString(params[2]);
+          z.codePoints().forEach(cp -> result.put(cp, null));
+        }
+        return new Script.PyjDict(result);
+      };
+    }
+
+    return (env, object, params) -> {
+      throw new IllegalArgumentException(
+          "Expected str.maketrans(x[, y[, z]]) but got (%s)".formatted(formatTypes(paramTypes)));
+    };
+  }
+
+  private static MethodInvoker translate(Class<?>[] paramTypes) {
+    if (paramTypes.length == 1 && paramTypes[0] != null) {
+      return (env, object, params) -> {
+        String str = (String) object;
+        Object table = params[0];
+        Map<?, ?> map = null;
+        Script.PyjObject pyjTable = null;
+        if (table instanceof Script.PyjDict dict) {
+          map = dict.getJavaMap();
+        } else if (table instanceof Map<?, ?> javaMap) {
+          map = javaMap;
+        } else if (table instanceof Script.PyjObject pyjObj) {
+          pyjTable = pyjObj;
+        } else {
+          throw new IllegalArgumentException(
+              "'%s' object is not subscriptable".formatted(Script.getSimpleTypeName(table)));
+        }
+
+        var out = new StringBuilder(str.length());
+        for (int i = 0; i < str.length(); ) {
+          int cp = str.codePointAt(i);
+          i += Character.charCount(cp);
+
+          boolean found = false;
+          Object replacement = null;
+          if (map != null) {
+            if (map.containsKey(cp)) {
+              found = true;
+              replacement = map.get(cp);
+            }
+          } else {
+            try {
+              Object result = pyjTable.callMethod(env, "__getitem__", cp);
+              if (result == Script.PyjObject.UNDEFINED_RESULT) {
+                throw new IllegalArgumentException(
+                    "'%s' object is not subscriptable"
+                        .formatted(Script.getSimpleTypeName(table)));
+              }
+              found = true;
+              replacement = result;
+            } catch (NoSuchElementException | IndexOutOfBoundsException ignored) {
+              // Unmapped code point stays unchanged.
+            }
+          }
+
+          if (!found) {
+            out.appendCodePoint(cp);
+          } else if (replacement == null) {
+            // Mapped to None: delete this character.
+          } else {
+            Object unwrapped = Script.TypeChecker.unwrapJavaString(replacement);
+            if (unwrapped instanceof Integer replCp) {
+              if (replCp < 0 || replCp > Character.MAX_CODE_POINT) {
+                throw new IllegalArgumentException(
+                    "character mapping must be in range(0x110000)");
+              }
+              out.appendCodePoint(replCp);
+            } else if (unwrapped instanceof String replStr) {
+              out.append(replStr);
+            } else {
+              throw new IllegalArgumentException(
+                  "character mapping must return integer, None or str");
+            }
+          }
+        }
+        return out.toString();
+      };
+    }
+    return (env, object, params) -> {
+      throw new IllegalArgumentException(
+          "Expected str.translate(table) but got (%s)".formatted(formatTypes(paramTypes)));
+    };
+  }
+
+  private static MethodInvoker format(Class<?>[] paramTypes) {
+    return (env, object, params) -> {
+      String template = (String) object;
+      int positionalCount = params.length;
+      Map<String, Object> kwargs = Collections.emptyMap();
+      if (positionalCount > 0 && params[positionalCount - 1] instanceof Script.KeywordArgs kw) {
+        kwargs = kw;
+        positionalCount--;
+      }
+      final int argCount = positionalCount;
+      final Map<String, Object> namedArgs = kwargs;
+      return formatTemplate(
+          template,
+          env,
+          /* allowPositional= */ true,
+          index -> {
+            if (index < 0 || index >= argCount) {
+              throw new IndexOutOfBoundsException(
+                  "Replacement index %d out of range for positional args tuple".formatted(index));
+            }
+            return params[index];
+          },
+          name -> {
+            if (!namedArgs.containsKey(name)) {
+              throw new NoSuchElementException("Key not found: " + name);
+            }
+            return namedArgs.get(name);
+          });
+    };
+  }
+
+  private static MethodInvoker formatMap(Class<?>[] paramTypes) {
+    if (paramTypes.length == 1 && paramTypes[0] != null) {
+      return (env, object, params) -> {
+        String template = (String) object;
+        Object mapping = params[0];
+        Map<?, ?> map = null;
+        Script.PyjObject pyjMapping = null;
+        if (mapping instanceof Script.PyjDict dict) {
+          map = dict.getJavaMap();
+        } else if (mapping instanceof Map<?, ?> javaMap) {
+          map = javaMap;
+        } else if (mapping instanceof Script.PyjObject pyjObj) {
+          pyjMapping = pyjObj;
+        } else {
+          throw new IllegalArgumentException(
+              "Expected mapping in str.format_map(mapping) but got %s"
+                  .formatted(Script.getSimpleTypeName(mapping)));
+        }
+
+        final Map<?, ?> finalMap = map;
+        final Script.PyjObject finalPyjMapping = pyjMapping;
+        return formatTemplate(
+            template,
+            env,
+            /* allowPositional= */ false,
+            index -> {
+              throw new IllegalArgumentException("Format string contains positional fields");
+            },
+            name -> {
+              if (finalMap != null) {
+                if (!finalMap.containsKey(name)) {
+                  throw new NoSuchElementException("Key not found: " + name);
+                }
+                return finalMap.get(name);
+              } else {
+                Object result = finalPyjMapping.callMethod(env, "__getitem__", name);
+                if (result == Script.PyjObject.UNDEFINED_RESULT) {
+                  throw new IllegalArgumentException(
+                      "'%s' object is not subscriptable"
+                          .formatted(Script.getSimpleTypeName(mapping)));
+                }
+                return result;
+              }
+            });
+      };
+    }
+    return (env, object, params) -> {
+      throw new IllegalArgumentException(
+          "Expected str.format_map(mapping) but got (%s)".formatted(formatTypes(paramTypes)));
+    };
+  }
+
+  @FunctionalInterface
+  private interface PositionalLookup {
+    Object get(int index);
+  }
+
+  @FunctionalInterface
+  private interface NamedLookup {
+    Object get(String name);
+  }
+
+  private static final class AutoIndexState {
+    int nextIndex = 0;
+    boolean usedAuto = false;
+    boolean usedManual = false;
+  }
+
+  private static String formatTemplate(
+      String template,
+      Script.Environment env,
+      boolean allowPositional,
+      PositionalLookup positionalLookup,
+      NamedLookup namedLookup) {
+    return formatTemplateInternal(
+        template, env, allowPositional, positionalLookup, namedLookup, new AutoIndexState());
+  }
+
+  private static String formatTemplateInternal(
+      String template,
+      Script.Environment env,
+      boolean allowPositional,
+      PositionalLookup positionalLookup,
+      NamedLookup namedLookup,
+      AutoIndexState state) {
+    var out = new StringBuilder(template.length());
+    int len = template.length();
+    int i = 0;
+    while (i < len) {
+      char c = template.charAt(i);
+      if (c == '{') {
+        if (i + 1 < len && template.charAt(i + 1) == '{') {
+          out.append('{');
+          i += 2;
+          continue;
+        }
+        int end = findMatchingClosingBrace(template, i);
+        if (end == -1) {
+          throw new IllegalArgumentException("Single '{' encountered in format string");
+        }
+        String field = template.substring(i + 1, end);
+        out.append(
+            evaluateFormatField(field, env, allowPositional, positionalLookup, namedLookup, state));
+        i = end + 1;
+      } else if (c == '}') {
+        if (i + 1 < len && template.charAt(i + 1) == '}') {
+          out.append('}');
+          i += 2;
+          continue;
+        }
+        throw new IllegalArgumentException("Single '}' encountered in format string");
+      } else {
+        out.append(c);
+        i++;
+      }
+    }
+    return out.toString();
+  }
+
+  private static int findMatchingClosingBrace(String template, int openIndex) {
+    int depth = 0;
+    for (int i = openIndex; i < template.length(); i++) {
+      char c = template.charAt(i);
+      if (c == '{') {
+        depth++;
+      } else if (c == '}') {
+        depth--;
+        if (depth == 0) {
+          return i;
+        }
+      }
+    }
+    return -1;
+  }
+
+  private static String evaluateFormatField(
+      String field,
+      Script.Environment env,
+      boolean allowPositional,
+      PositionalLookup positionalLookup,
+      NamedLookup namedLookup,
+      AutoIndexState state) {
+    // Split top-level field into: fieldName [!conversion] [:formatSpec]
+    int colonIdx = -1;
+    int bangIdx = -1;
+    int bracketDepth = 0;
+    int braceDepth = 0;
+    for (int i = 0; i < field.length(); i++) {
+      char c = field.charAt(i);
+      if (c == '[') {
+        bracketDepth++;
+      } else if (c == ']') {
+        bracketDepth--;
+      } else if (c == '{') {
+        braceDepth++;
+      } else if (c == '}') {
+        braceDepth--;
+      } else if (bracketDepth == 0 && braceDepth == 0) {
+        if (c == ':' && colonIdx == -1) {
+          colonIdx = i;
+          break;
+        } else if (c == '!' && bangIdx == -1) {
+          bangIdx = i;
+        }
+      }
+    }
+
+    String fieldName;
+    char conversion = 0;
+    String rawFormatSpec = "";
+    if (colonIdx != -1) {
+      rawFormatSpec = field.substring(colonIdx + 1);
+      String beforeColon = field.substring(0, colonIdx);
+      if (bangIdx != -1 && bangIdx < colonIdx) {
+        fieldName = beforeColon.substring(0, bangIdx);
+        conversion = parseConversion(beforeColon.substring(bangIdx + 1));
+      } else {
+        fieldName = beforeColon;
+      }
+    } else if (bangIdx != -1) {
+      fieldName = field.substring(0, bangIdx);
+      conversion = parseConversion(field.substring(bangIdx + 1));
+    } else {
+      fieldName = field;
+    }
+
+    Object value =
+        resolveFieldName(fieldName, env, allowPositional, positionalLookup, namedLookup, state);
+    value = Script.TypeChecker.unwrapJavaString(value);
+
+    if (conversion != 0) {
+      value = applyConversion(value, conversion);
+    }
+
+    String formatSpec =
+        rawFormatSpec.indexOf('{') != -1 || rawFormatSpec.indexOf('}') != -1
+            ? formatTemplateInternal(
+                rawFormatSpec, env, allowPositional, positionalLookup, namedLookup, state)
+            : rawFormatSpec;
+
+    return applyFormatSpec(value, formatSpec);
+  }
+
+  private static char parseConversion(String conv) {
+    if (conv.length() == 1) {
+      char c = conv.charAt(0);
+      if (c == 's' || c == 'r' || c == 'a') {
+        return c;
+      }
+    }
+    throw new IllegalArgumentException("Unknown conversion specifier %s".formatted(conv));
+  }
+
+  private static String applyConversion(Object value, char conversion) {
+    return switch (conversion) {
+      case 's' -> Script.PyjObjects.toString(value);
+      case 'r' -> Script.PyjObjects.toRepr(value);
+      case 'a' -> toAscii(Script.PyjObjects.toRepr(value));
+      default -> throw new IllegalArgumentException("Unknown conversion specifier " + conversion);
+    };
+  }
+
+  private static String toAscii(String str) {
+    var out = new StringBuilder(str.length());
+    for (int i = 0; i < str.length(); ) {
+      int cp = str.codePointAt(i);
+      i += Character.charCount(cp);
+      if (cp <= 0x7F) {
+        out.append((char) cp);
+      } else if (cp <= 0xFF) {
+        out.append("\\x%02x".formatted(cp));
+      } else if (cp <= 0xFFFF) {
+        out.append("\\u%04x".formatted(cp));
+      } else {
+        out.append("\\U%08x".formatted(cp));
+      }
+    }
+    return out.toString();
+  }
+
+  private static Object resolveFieldName(
+      String fieldName,
+      Script.Environment env,
+      boolean allowPositional,
+      PositionalLookup positionalLookup,
+      NamedLookup namedLookup,
+      AutoIndexState state) {
+    // Parse root name before first '.' or '['.
+    int len = fieldName.length();
+    int pos = 0;
+    while (pos < len && fieldName.charAt(pos) != '.' && fieldName.charAt(pos) != '[') {
+      pos++;
+    }
+    String root = fieldName.substring(0, pos);
+    Object current;
+    if (root.isEmpty()) {
+      if (!allowPositional) {
+        throw new IllegalArgumentException("Format string contains positional fields");
+      }
+      if (state.usedManual) {
+        throw new IllegalArgumentException(
+            "cannot switch from manual field specification to automatic field numbering");
+      }
+      state.usedAuto = true;
+      current = positionalLookup.get(state.nextIndex++);
+    } else if (isAllAsciiDigits(root)) {
+      if (!allowPositional) {
+        throw new IllegalArgumentException("Format string contains positional fields");
+      }
+      if (state.usedAuto) {
+        throw new IllegalArgumentException(
+            "cannot switch from automatic field numbering to manual field specification");
+      }
+      state.usedManual = true;
+      current = positionalLookup.get(Integer.parseInt(root));
+    } else {
+      current = namedLookup.get(root);
+    }
+
+    // Traverse any chained .attr and [index] accesses.
+    while (pos < len) {
+      char sep = fieldName.charAt(pos);
+      if (sep == '.') {
+        pos++;
+        int attrStart = pos;
+        while (pos < len && fieldName.charAt(pos) != '.' && fieldName.charAt(pos) != '[') {
+          pos++;
+        }
+        String attr = fieldName.substring(attrStart, pos);
+        if (attr.isEmpty()) {
+          throw new IllegalArgumentException("Empty attribute in format string");
+        }
+        current = getFormatAttribute(current, attr, env);
+      } else if (sep == '[') {
+        int closeBracket = fieldName.indexOf(']', pos + 1);
+        if (closeBracket == -1) {
+          throw new IllegalArgumentException("Missing ']' in format string");
+        }
+        String indexText = fieldName.substring(pos + 1, closeBracket);
+        Object key = isAllAsciiDigits(indexText) ? Integer.parseInt(indexText) : indexText;
+        current = Script.ArrayIndex.getItem(current, key);
+        pos = closeBracket + 1;
+      } else {
+        throw new IllegalArgumentException(
+            "Unexpected character '%c' in format field '%s'".formatted(sep, fieldName));
+      }
+    }
+
+    return current;
+  }
+
+  private static Object getFormatAttribute(Object target, String attr, Script.Environment env) {
+    if (env instanceof Script.GlobalContext gc) {
+      return new Script.FieldAccess(null, new Script.Identifier(attr), gc.symbolCache)
+          .getField(target);
+    }
+    if (target instanceof Script.PyjObject pyjObj) {
+      if (!pyjObj.__dict__.isEmpty() && pyjObj.__dict__.__contains__(attr)) {
+        return pyjObj.__dict__.__getitem__(attr);
+      }
+      var member = pyjObj.__class__.lookupMember(attr);
+      if (member instanceof Script.PyjClass.MemberLookup.ClassAttr(var val)) {
+        return val;
+      }
+    }
+    throw new NoSuchElementException(
+        "'%s' object has no attribute '%s'".formatted(Script.getSimpleTypeName(target), attr));
+  }
+
+  private static boolean isAllAsciiDigits(String str) {
+    if (str.isEmpty()) {
+      return false;
+    }
+    for (int i = 0; i < str.length(); i++) {
+      char c = str.charAt(i);
+      if (c < '0' || c > '9') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static String applyFormatSpec(Object value, String spec) {
+    if (spec.isEmpty()) {
+      return Script.PyjObjects.toString(value);
+    }
+
+    int len = spec.length();
+    int pos = 0;
+
+    String fill = " ";
+    char align = 0;
+    if (pos < len) {
+      int firstCp = spec.codePointAt(pos);
+      int firstLen = Character.charCount(firstCp);
+      if (pos + firstLen < len && isAlignChar(spec.charAt(pos + firstLen))) {
+        fill = spec.substring(pos, pos + firstLen);
+        align = spec.charAt(pos + firstLen);
+        pos += firstLen + 1;
+      } else if (isAlignChar(spec.charAt(pos))) {
+        align = spec.charAt(pos);
+        pos++;
+      }
+    }
+
+    char sign = 0;
+    if (pos < len && (spec.charAt(pos) == '+' || spec.charAt(pos) == '-' || spec.charAt(pos) == ' ')) {
+      sign = spec.charAt(pos);
+      pos++;
+    }
+
+    boolean alternateForm = false;
+    if (pos < len && spec.charAt(pos) == '#') {
+      alternateForm = true;
+      pos++;
+    }
+
+    boolean zeroPad = false;
+    if (pos < len && spec.charAt(pos) == '0') {
+      zeroPad = true;
+      pos++;
+    }
+
+    int width = -1;
+    int widthStart = pos;
+    while (pos < len && spec.charAt(pos) >= '0' && spec.charAt(pos) <= '9') {
+      pos++;
+    }
+    if (pos > widthStart) {
+      width = Integer.parseInt(spec.substring(widthStart, pos));
+    }
+
+    char grouping = 0;
+    if (pos < len && (spec.charAt(pos) == ',' || spec.charAt(pos) == '_')) {
+      grouping = spec.charAt(pos);
+      pos++;
+    }
+
+    int precision = -1;
+    if (pos < len && spec.charAt(pos) == '.') {
+      pos++;
+      int precStart = pos;
+      while (pos < len && spec.charAt(pos) >= '0' && spec.charAt(pos) <= '9') {
+        pos++;
+      }
+      if (pos == precStart) {
+        throw new IllegalArgumentException(
+            "Format specifier missing precision in '%s'".formatted(spec));
+      }
+      precision = Integer.parseInt(spec.substring(precStart, pos));
+    }
+
+    char type = 0;
+    if (pos < len) {
+      type = spec.charAt(pos);
+      pos++;
+    }
+    if (pos != len) {
+      throw new IllegalArgumentException("Invalid format specifier '%s'".formatted(spec));
+    }
+
+    if (zeroPad && align == 0) {
+      fill = "0";
+      align = '=';
+    }
+
+    boolean isNumericValue = value instanceof Number && !(value instanceof Boolean);
+    boolean isIntegralValue =
+        value instanceof Integer
+            || value instanceof Long
+            || value instanceof Short
+            || value instanceof Byte;
+
+    String prefix = "";
+    String body;
+    char defaultAlign;
+
+    if (type == 's' || (type == 0 && !isNumericValue)) {
+      if (sign != 0 || alternateForm || grouping != 0) {
+        throw new IllegalArgumentException(
+            "Format code '%s' not allowed for string value".formatted(spec));
+      }
+      if (type == 's' && !(value instanceof String)) {
+        throw new IllegalArgumentException(
+            "Unknown format code 's' for object of type '%s'"
+                .formatted(Script.getSimpleTypeName(value)));
+      }
+      String text = Script.PyjObjects.toString(value);
+      if (precision >= 0 && text.codePointCount(0, text.length()) > precision) {
+        text = text.substring(0, text.offsetByCodePoints(0, precision));
+      }
+      body = text;
+      defaultAlign = '<';
+    } else if (type == 'd'
+        || type == 'b'
+        || type == 'o'
+        || type == 'x'
+        || type == 'X'
+        || type == 'c'
+        || (type == 0 && isIntegralValue)) {
+      if (!isIntegralValue) {
+        throw new IllegalArgumentException(
+            "Unknown format code '%c' for object of type '%s'"
+                .formatted(type == 0 ? 'd' : type, Script.getSimpleTypeName(value)));
+      }
+      long num = ((Number) value).longValue();
+      if (type == 'c') {
+        if (sign != 0 || alternateForm || grouping != 0 || precision >= 0) {
+          throw new IllegalArgumentException(
+              "Format specifier '%s' not allowed with 'c' format code".formatted(spec));
+        }
+        int cp = (int) num;
+        if (num < 0 || num > Character.MAX_CODE_POINT) {
+          throw new IllegalArgumentException("%c arg not in range(0x110000)");
+        }
+        body = new String(Character.toChars(cp));
+        defaultAlign = '<';
+      } else {
+        if (precision >= 0) {
+          throw new IllegalArgumentException(
+              "Precision not allowed in integer format specifier '%s'".formatted(spec));
+        }
+        if (num < 0) {
+          prefix = "-";
+        } else if (sign == '+') {
+          prefix = "+";
+        } else if (sign == ' ') {
+          prefix = " ";
+        }
+        long magnitude = num < 0 ? -num : num;
+        char effectiveType = type == 0 ? 'd' : type;
+        int groupSize;
+        switch (effectiveType) {
+          case 'b' -> {
+            if (alternateForm) {
+              prefix += "0b";
+            }
+            body = Long.toUnsignedString(magnitude, 2);
+            groupSize = 4;
+          }
+          case 'o' -> {
+            if (alternateForm) {
+              prefix += "0o";
+            }
+            body = Long.toUnsignedString(magnitude, 8);
+            groupSize = 4;
+          }
+          case 'x' -> {
+            if (alternateForm) {
+              prefix += "0x";
+            }
+            body = Long.toUnsignedString(magnitude, 16);
+            groupSize = 4;
+          }
+          case 'X' -> {
+            if (alternateForm) {
+              prefix += "0X";
+            }
+            body = Long.toUnsignedString(magnitude, 16).toUpperCase(Locale.ROOT);
+            groupSize = 4;
+          }
+          default -> {
+            body = Long.toUnsignedString(magnitude, 10);
+            groupSize = 3;
+          }
+        }
+        if (grouping != 0) {
+          if (grouping == ',' && effectiveType != 'd') {
+            throw new IllegalArgumentException(
+                "Cannot specify ',' with '%c'".formatted(effectiveType));
+          }
+          body = insertGrouping(body, groupSize, grouping);
+        }
+        defaultAlign = '>';
+      }
+    } else if (type == 'f'
+        || type == 'F'
+        || type == 'e'
+        || type == 'E'
+        || type == 'g'
+        || type == 'G'
+        || type == '%'
+        || (type == 0 && isNumericValue)) {
+      if (!isNumericValue) {
+        throw new IllegalArgumentException(
+            "Unknown format code '%c' for object of type '%s'"
+                .formatted(type, Script.getSimpleTypeName(value)));
+      }
+      double num = ((Number) value).doubleValue();
+      if (type == '%') {
+        num *= 100.0;
+      }
+      boolean isNegative = Double.doubleToRawLongBits(num) < 0 && !Double.isNaN(num);
+      if (isNegative) {
+        prefix = "-";
+      } else if (sign == '+') {
+        prefix = "+";
+      } else if (sign == ' ') {
+        prefix = " ";
+      }
+      double absNum = Math.abs(num);
+
+      if (type == 0 && precision < 0 && !alternateForm && grouping == 0) {
+        body = Double.toString(absNum);
+      } else {
+        char printfType = (type == 0) ? 'g' : (type == '%' || type == 'F') ? 'f' : type;
+        var fmt = new StringBuilder("%");
+        if (alternateForm) {
+          fmt.append('#');
+        }
+        if (precision >= 0) {
+          fmt.append('.').append(precision);
+        } else if (type == '%' || type == 'f' || type == 'F' || type == 'e' || type == 'E') {
+          fmt.append(".6");
+        }
+        fmt.append(printfType);
+        body = String.format(Locale.ROOT, fmt.toString(), absNum);
+        if (type == 'F') {
+          body = body.toUpperCase(Locale.ROOT);
+        }
+        if (grouping != 0 && Double.isFinite(absNum)) {
+          body = insertFloatGrouping(body, grouping);
+        }
+        if (type == '%') {
+          body += "%";
+        }
+      }
+      defaultAlign = '>';
+    } else {
+      throw new IllegalArgumentException(
+          "Unknown format code '%c' for object of type '%s'"
+              .formatted(type, Script.getSimpleTypeName(value)));
+    }
+
+    char effectiveAlign = align == 0 ? defaultAlign : align;
+    if (effectiveAlign == '=' && !isNumericValue) {
+      throw new IllegalArgumentException("'=' alignment not allowed in string format specifier");
+    }
+
+    if (width <= 0) {
+      return prefix + body;
+    }
+    int totalLen =
+        prefix.codePointCount(0, prefix.length()) + body.codePointCount(0, body.length());
+    int pad = width - totalLen;
+    if (pad <= 0) {
+      return prefix + body;
+    }
+    return switch (effectiveAlign) {
+      case '<' -> prefix + body + fill.repeat(pad);
+      case '>' -> fill.repeat(pad) + prefix + body;
+      case '=' -> prefix + fill.repeat(pad) + body;
+      case '^' -> {
+        int left = pad / 2;
+        int right = pad - left;
+        yield fill.repeat(left) + prefix + body + fill.repeat(right);
+      }
+      default -> prefix + body;
+    };
+  }
+
+  private static boolean isAlignChar(char c) {
+    return c == '<' || c == '>' || c == '^' || c == '=';
+  }
+
+  private static String insertGrouping(String digits, int groupSize, char sep) {
+    int len = digits.length();
+    if (len <= groupSize) {
+      return digits;
+    }
+    var out = new StringBuilder(len + len / groupSize);
+    int firstGroup = len % groupSize;
+    if (firstGroup == 0) {
+      firstGroup = groupSize;
+    }
+    out.append(digits, 0, firstGroup);
+    for (int i = firstGroup; i < len; i += groupSize) {
+      out.append(sep).append(digits, i, i + groupSize);
+    }
+    return out.toString();
+  }
+
+  private static String insertFloatGrouping(String formatted, char sep) {
+    int split = formatted.length();
+    for (int i = 0; i < formatted.length(); i++) {
+      char c = formatted.charAt(i);
+      if (c < '0' || c > '9') {
+        split = i;
+        break;
+      }
+    }
+    return insertGrouping(formatted.substring(0, split), 3, sep) + formatted.substring(split);
   }
 
   private static boolean isCased(int cp) {

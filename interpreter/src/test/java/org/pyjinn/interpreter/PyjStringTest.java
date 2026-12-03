@@ -579,6 +579,185 @@ public class PyjStringTest {
   }
 
   @Test
+  public void maketransAndTranslate() throws Exception {
+    execute(
+        """
+        t1 = str.maketrans({'a': '1', 98: '2', 'c': None})
+        r1 = 'abcd'.translate(t1)
+
+        t2 = str.maketrans('ab', 'cd')
+        r2 = 'abc'.translate(t2)
+
+        t3 = str.maketrans('ab', 'cd', 'be')
+        r3 = 'abcde'.translate(t3)
+
+        t4 = str.maketrans({'a': 'XYZ', 'b': 66, 'c': None})
+        r4 = 'abcd'.translate(t4)
+
+        t5 = ''.maketrans('aeiou', '12345')
+        r5 = 'hello world'.translate(t5)
+
+        t6 = str.maketrans(JavaString('ab'), JavaString('XY'), JavaString('c'))
+        r6 = 'abcd'.translate(t6)
+
+        jmap = JavaMap({97: 'A', 98: None})
+        r7 = 'abc'.translate(str.maketrans(jmap))
+        r8 = 'abc'.translate(jmap)
+
+        # Strip punctuation idiom
+        punct_table = str.maketrans('', '', '!,?.')
+        r9 = 'Hello, world!'.translate(punct_table)
+
+        # Custom mapping object with __getitem__
+        class UpperA:
+          def __getitem__(self, cp):
+            if cp == 97:
+              return 'A'
+            return cp
+
+        r10 = 'banana'.translate(UpperA())
+
+        is_dict = isinstance(t2, dict)
+        """);
+
+    assertEquals(new Script.PyjDict(java.util.Map.of(97, 99, 98, 100)), getVariable("t2"));
+    assertEquals("12d", getVariable("r1"));
+    assertEquals("cdc", getVariable("r2"));
+    assertEquals("ccd", getVariable("r3"));
+    assertEquals("XYZBd", getVariable("r4"));
+    assertEquals("h2ll4 w4rld", getVariable("r5"));
+    assertEquals("XYd", getVariable("r6"));
+    assertEquals("Ac", getVariable("r7"));
+    assertEquals("Ac", getVariable("r8"));
+    assertEquals("Hello world", getVariable("r9"));
+    assertEquals("bAnAnA", getVariable("r10"));
+    assertEquals(true, getVariable("is_dict"));
+
+    assertThrows(IllegalArgumentException.class, () -> execute("str.maketrans('ab', 'c')"));
+    assertThrows(IllegalArgumentException.class, () -> execute("str.maketrans({'ab': 'x'})"));
+    assertThrows(IllegalArgumentException.class, () -> execute("str.maketrans({1.5: 'x'})"));
+    assertThrows(IllegalArgumentException.class, () -> execute("str.maketrans()"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'a'.translate({97: -1})"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'a'.translate({97: [1]})"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'a'.translate(123)"));
+  }
+
+  @Test
+  public void formatBasicAndTraversal() throws Exception {
+    execute(
+        """
+        f1 = '{} + {} = {}'.format(1, 2, 3)
+        f2 = '{1} {0} {x}'.format('a', 'b', x='c')
+        f3 = '{} and {name}'.format('first', name='second')
+        f4 = '{{{}}}'.format('hi')
+        f5 = 'literal {{ and }}'.format()
+        f6 = '{0[1]} {d[k]} {d[0]}'.format(['x', 'y'], d={'k': 'v', 0: 'zero'})
+        f7 = '{!s} {!r} {!a}'.format('hi', 'hi', 'café')
+        f8 = '{}'.format(JavaString('wrapped'))
+
+        @dataclass
+        class Point:
+          x: int
+          y: int
+
+        p = Point(3, 4)
+        f9 = '({0.x}, {0.y})'.format(p)
+        f10 = '{pts[0].x}:{pts[1].y}'.format(pts=[Point(1, 2), Point(5, 6)])
+
+        # Java static String.format still works via str/String class
+        f11 = str.format('%s-%d', JavaArray(('item', 7)))
+        """);
+
+    assertEquals("1 + 2 = 3", getVariable("f1"));
+    assertEquals("b a c", getVariable("f2"));
+    assertEquals("first and second", getVariable("f3"));
+    assertEquals("{hi}", getVariable("f4"));
+    assertEquals("literal { and }", getVariable("f5"));
+    assertEquals("y v zero", getVariable("f6"));
+    assertEquals("hi \"hi\" \"caf\\xe9\"", getVariable("f7"));
+    assertEquals("wrapped", getVariable("f8"));
+    assertEquals("(3, 4)", getVariable("f9"));
+    assertEquals("1:6", getVariable("f10"));
+    assertEquals("item-7", getVariable("f11"));
+
+    assertThrows(IllegalArgumentException.class, () -> execute("'{'.format()"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'}'.format()"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'{0} {}'.format(1, 2)"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'{} {0}'.format(1, 2)"));
+    assertThrows(IndexOutOfBoundsException.class, () -> execute("'{} {}'.format(1)"));
+    assertThrows(NoSuchElementException.class, () -> execute("'{missing}'.format(a=1)"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'{!z}'.format('a')"));
+  }
+
+  @Test
+  public void formatSpecs() throws Exception {
+    execute(
+        """
+        s1 = '{:<5}|{:>5}|{:^5}'.format('a', 'a', 'a')
+        s2 = '{:*^4}|{:*^5}|{:*^6}'.format('a', 'ab', 'ab')
+        s3 = '{:.3}|{:6.3}'.format('hello', 'hello')
+        s4 = '{:5}|{:5}'.format('hi', 42)
+        s5 = '{:05d}|{:0=8d}|{:+08d}|{: d}'.format(42, -42, 42, 42)
+        s6 = '{:,d}|{:_d}'.format(1000000, 1000000)
+        s7 = '{:b}|{:08b}|{:#b}|{:#o}|{:#x}|{:#X}|{:_x}'.format(10, 10, 10, 8, 255, 255, 65535)
+        s8 = '{:c}'.format(65)
+        s9 = '{:.2f}|{:,.2f}|{:+.2f}|{:.1%}|{:e}'.format(3.14159, 12345.678, 3.14159, 0.256, 1234.5)
+        s10 = '{:.2f}'.format(42)
+        s11 = '{:{align}{width}}'.format('hi', align='^', width=6)
+        s12 = '{:.{prec}f}'.format(3.14159, prec=3)
+        s13 = '{!r:>8}'.format('hi')
+        """);
+
+    assertEquals("a    |    a|  a  ", getVariable("s1"));
+    assertEquals("*a**|*ab**|**ab**", getVariable("s2"));
+    assertEquals("hel|hel   ", getVariable("s3"));
+    assertEquals("hi   |   42", getVariable("s4"));
+    assertEquals("00042|-0000042|+0000042| 42", getVariable("s5"));
+    assertEquals("1,000,000|1_000_000", getVariable("s6"));
+    assertEquals("1010|00001010|0b1010|0o10|0xff|0XFF|ffff", getVariable("s7"));
+    assertEquals("A", getVariable("s8"));
+    assertEquals("3.14|12,345.68|+3.14|25.6%|1.234500e+03", getVariable("s9"));
+    assertEquals("42.00", getVariable("s10"));
+    assertEquals("  hi  ", getVariable("s11"));
+    assertEquals("3.142", getVariable("s12"));
+    assertEquals("    \"hi\"", getVariable("s13"));
+
+    assertThrows(IllegalArgumentException.class, () -> execute("'{:s}'.format(123)"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'{:d}'.format('abc')"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'{:=5}'.format('abc')"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'{:,x}'.format(255)"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'{:.2d}'.format(42)"));
+  }
+
+  @Test
+  public void formatMap() throws Exception {
+    execute(
+        """
+        m1 = '{name} is {age:02d}'.format_map({'name': 'Alice', 'age': 7})
+        m2 = '{a} + {b}'.format_map(JavaMap({'a': 1, 'b': 2}))
+        m3 = '{user[name]} ({val:.{prec}f})'.format_map({'user': {'name': 'Bob'}, 'val': 2.5, 'prec': 2})
+
+        class DefaultMap:
+          def __init__(self, data):
+            self.data = data
+          def __getitem__(self, key):
+            return self.data.get(key, '<missing:' + key + '>')
+
+        m4 = '{a} and {b}'.format_map(DefaultMap({'a': 'found'}))
+        """);
+
+    assertEquals("Alice is 07", getVariable("m1"));
+    assertEquals("1 + 2", getVariable("m2"));
+    assertEquals("Bob (2.50)", getVariable("m3"));
+    assertEquals("found and <missing:b>", getVariable("m4"));
+
+    assertThrows(IllegalArgumentException.class, () -> execute("'{}'.format_map({'a': 1})"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'{0}'.format_map({'0': 'a'})"));
+    assertThrows(NoSuchElementException.class, () -> execute("'{missing}'.format_map({'a': 1})"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'{a}'.format_map(123)"));
+  }
+
+  @Test
   public void javaStringFallbackStillWorks() throws Exception {
     execute(
         """

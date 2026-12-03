@@ -7197,7 +7197,7 @@ public class Script {
   static class GlobalContext extends Context implements Environment {
     private final Script script;
     private final String moduleFilename;
-    private final SymbolCache symbolCache;
+    final SymbolCache symbolCache;
     private final List<Statement> globalStatements = new ArrayList<>();
     private final PyjDict vars = new PyjDict();
     private boolean halted = false; // If true, the script is exiting and this module must halt.
