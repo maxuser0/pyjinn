@@ -13,39 +13,6 @@ import com.google.gson.JsonObject;
 import java.util.function.Predicate;
 import org.junit.jupiter.api.Test;
 
-// TODO(maxsuer): Add tests for:
-// del x
-// del x.y
-// del x[y]
-// if not x: y
-// for x in y: break
-// x: y = z
-// x: y = z, w
-// x = z, w
-// -1.2
-// ~1
-// blockAttrs = "" if match.group(2) is None else match.group(2)
-// "" # should result in an empty str constant, not empty JoinedStr
-// return # AST node should have a null value
-// for i, x in y, z: w # both i, x and y, z should be tuples in AST
-// global x
-// global x, y
-// raise x
-// def f(x, y=None): return
-// lambda: x # lambda with no args
-//
-// try:
-//   x
-// except:
-//   w
-// finally:
-//  z
-//
-// try:
-//   x
-// except y as z:
-//   w
-
 class PyjinnParserTest {
 
   private static PyjinnParser.ParserOutput parseTrees(String source) throws Exception {
@@ -2908,6 +2875,455 @@ class PyjinnParserTest {
                   case Point(a, b):
                     pass
                 """));
+  }
+
+  @Test
+  void deleteName() throws Exception {
+    var parserOutput = parseTrees("del x");
+    var ast = parserOutput.jsonAst();
+
+    var deleteStmt = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Delete", deleteStmt.get("type").getAsString());
+
+    var targets = deleteStmt.get("targets").getAsJsonArray();
+    assertEquals(1, targets.size());
+    assertName("x", targets.get(0));
+  }
+
+  @Test
+  void deleteAttribute() throws Exception {
+    var parserOutput = parseTrees("del x.y");
+    var ast = parserOutput.jsonAst();
+
+    var deleteStmt = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Delete", deleteStmt.get("type").getAsString());
+
+    var targets = deleteStmt.get("targets").getAsJsonArray();
+    assertEquals(1, targets.size());
+
+    var attr = targets.get(0).getAsJsonObject();
+    assertEquals("Attribute", attr.get("type").getAsString());
+    assertName("x", attr.get("value"));
+    assertEquals("y", attr.get("attr").getAsString());
+  }
+
+  @Test
+  void deleteSubscript() throws Exception {
+    var parserOutput = parseTrees("del x[y]");
+    var ast = parserOutput.jsonAst();
+
+    var deleteStmt = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Delete", deleteStmt.get("type").getAsString());
+
+    var targets = deleteStmt.get("targets").getAsJsonArray();
+    assertEquals(1, targets.size());
+
+    var subscript = targets.get(0).getAsJsonObject();
+    assertEquals("Subscript", subscript.get("type").getAsString());
+    assertName("x", subscript.get("value"));
+    assertName("y", subscript.get("slice"));
+  }
+
+  @Test
+  void oneLineIfNotStatement() throws Exception {
+    var parserOutput = parseTrees("if not x: y");
+    var ast = parserOutput.jsonAst();
+
+    var ifStmt = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("If", ifStmt.get("type").getAsString());
+
+    var test = ifStmt.get("test").getAsJsonObject();
+    assertEquals("UnaryOp", test.get("type").getAsString());
+    assertEquals("Not", test.get("op").getAsJsonObject().get("type").getAsString());
+    assertName("x", test.get("operand"));
+
+    var body = ifStmt.get("body").getAsJsonArray();
+    assertEquals(1, body.size());
+    var expr = body.get(0).getAsJsonObject();
+    assertEquals("Expr", expr.get("type").getAsString());
+    assertName("y", expr.get("value"));
+
+    var orelse = ifStmt.get("orelse").getAsJsonArray();
+    assertEquals(0, orelse.size());
+  }
+
+  @Test
+  void forBreakStatement() throws Exception {
+    var parserOutput = parseTrees("for x in y: break");
+    var ast = parserOutput.jsonAst();
+
+    var forStmt = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("For", forStmt.get("type").getAsString());
+    assertName("x", forStmt.get("target"));
+    assertName("y", forStmt.get("iter"));
+
+    var body = forStmt.get("body").getAsJsonArray();
+    assertEquals(1, body.size());
+    assertEquals("Break", body.get(0).getAsJsonObject().get("type").getAsString());
+
+    var orelse = forStmt.get("orelse").getAsJsonArray();
+    assertEquals(0, orelse.size());
+  }
+
+  @Test
+  void annotatedAssignment() throws Exception {
+    var parserOutput = parseTrees("x: y = z");
+    var ast = parserOutput.jsonAst();
+
+    var annAssign = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("AnnAssign", annAssign.get("type").getAsString());
+    assertName("x", annAssign.get("target"));
+    assertName("y", annAssign.get("annotation"));
+    assertName("z", annAssign.get("value"));
+  }
+
+  @Test
+  void annotatedAssignmentTuple() throws Exception {
+    var parserOutput = parseTrees("x: y = z, w");
+    var ast = parserOutput.jsonAst();
+
+    var annAssign = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("AnnAssign", annAssign.get("type").getAsString());
+    assertName("x", annAssign.get("target"));
+    assertName("y", annAssign.get("annotation"));
+
+    var value = annAssign.get("value").getAsJsonObject();
+    assertEquals("Tuple", value.get("type").getAsString());
+    var elts = value.get("elts").getAsJsonArray();
+    assertEquals(2, elts.size());
+    assertName("z", elts.get(0));
+    assertName("w", elts.get(1));
+  }
+
+  @Test
+  void assignmentToTuple() throws Exception {
+    var parserOutput = parseTrees("x = z, w");
+    var ast = parserOutput.jsonAst();
+
+    var assign = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Assign", assign.get("type").getAsString());
+
+    var targets = assign.get("targets").getAsJsonArray();
+    assertEquals(1, targets.size());
+    assertName("x", targets.get(0));
+
+    var value = assign.get("value").getAsJsonObject();
+    assertEquals("Tuple", value.get("type").getAsString());
+    var elts = value.get("elts").getAsJsonArray();
+    assertEquals(2, elts.size());
+    assertName("z", elts.get(0));
+    assertName("w", elts.get(1));
+  }
+
+  @Test
+  void negativeFloatConstant() throws Exception {
+    var parserOutput = parseTrees("-1.2");
+    var ast = parserOutput.jsonAst();
+
+    var expr = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Expr", expr.get("type").getAsString());
+
+    var unaryOp = expr.get("value").getAsJsonObject();
+    assertEquals("UnaryOp", unaryOp.get("type").getAsString());
+    assertEquals("USub", unaryOp.get("op").getAsJsonObject().get("type").getAsString());
+
+    var operand = unaryOp.get("operand").getAsJsonObject();
+    assertEquals("Constant", operand.get("type").getAsString());
+    assertEquals("float", operand.get("typename").getAsString());
+    assertEquals(1.2, operand.get("value").getAsDouble(), 1e-8);
+  }
+
+  @Test
+  void bitwiseInvertConstant() throws Exception {
+    var parserOutput = parseTrees("~1");
+    var ast = parserOutput.jsonAst();
+
+    var expr = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Expr", expr.get("type").getAsString());
+
+    var unaryOp = expr.get("value").getAsJsonObject();
+    assertEquals("UnaryOp", unaryOp.get("type").getAsString());
+    assertEquals("Invert", unaryOp.get("op").getAsJsonObject().get("type").getAsString());
+
+    var operand = unaryOp.get("operand").getAsJsonObject();
+    assertEquals("Constant", operand.get("type").getAsString());
+    assertEquals("int", operand.get("typename").getAsString());
+    assertEquals(1, operand.get("value").getAsInt());
+  }
+
+  @Test
+  void conditionalExpression() throws Exception {
+    var parserOutput =
+        parseTrees("blockAttrs = \"\" if match.group(2) is None else match.group(2)");
+    var ast = parserOutput.jsonAst();
+
+    var assign = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Assign", assign.get("type").getAsString());
+
+    var targets = assign.get("targets").getAsJsonArray();
+    assertEquals(1, targets.size());
+    assertName("blockAttrs", targets.get(0));
+
+    var ifExp = assign.get("value").getAsJsonObject();
+    assertEquals("IfExp", ifExp.get("type").getAsString());
+
+    // test: match.group(2) is None
+    var test = ifExp.get("test").getAsJsonObject();
+    assertEquals("Compare", test.get("type").getAsString());
+
+    var leftCall = test.get("left").getAsJsonObject();
+    assertEquals("Call", leftCall.get("type").getAsString());
+    var leftFunc = leftCall.get("func").getAsJsonObject();
+    assertEquals("Attribute", leftFunc.get("type").getAsString());
+    assertName("match", leftFunc.get("value"));
+    assertEquals("group", leftFunc.get("attr").getAsString());
+    var leftArgs = leftCall.get("args").getAsJsonArray();
+    assertEquals(1, leftArgs.size());
+    assertEquals(2, leftArgs.get(0).getAsJsonObject().get("value").getAsInt());
+
+    var ops = test.get("ops").getAsJsonArray();
+    assertEquals(1, ops.size());
+    assertEquals("Is", ops.get(0).getAsJsonObject().get("type").getAsString());
+
+    var comparators = test.get("comparators").getAsJsonArray();
+    assertEquals(1, comparators.size());
+    var noneConst = comparators.get(0).getAsJsonObject();
+    assertEquals("Constant", noneConst.get("type").getAsString());
+    assertEquals("NoneType", noneConst.get("typename").getAsString());
+    assertTrue(noneConst.get("value").isJsonNull());
+
+    // body: ""
+    var body = ifExp.get("body").getAsJsonObject();
+    assertEquals("Constant", body.get("type").getAsString());
+    assertEquals("str", body.get("typename").getAsString());
+    assertEquals("", body.get("value").getAsString());
+
+    // orelse: match.group(2)
+    var orelseCall = ifExp.get("orelse").getAsJsonObject();
+    assertEquals("Call", orelseCall.get("type").getAsString());
+    var orelseFunc = orelseCall.get("func").getAsJsonObject();
+    assertEquals("Attribute", orelseFunc.get("type").getAsString());
+    assertName("match", orelseFunc.get("value"));
+    assertEquals("group", orelseFunc.get("attr").getAsString());
+    var orelseArgs = orelseCall.get("args").getAsJsonArray();
+    assertEquals(1, orelseArgs.size());
+    assertEquals(2, orelseArgs.get(0).getAsJsonObject().get("value").getAsInt());
+  }
+
+  @Test
+  void emptyStringConstant() throws Exception {
+    var parserOutput = parseTrees("\"\"");
+    var ast = parserOutput.jsonAst();
+
+    var expr = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Expr", expr.get("type").getAsString());
+
+    var value = expr.get("value").getAsJsonObject();
+    assertEquals("Constant", value.get("type").getAsString());
+    assertEquals("str", value.get("typename").getAsString());
+    assertEquals("", value.get("value").getAsString());
+  }
+
+  @Test
+  void returnNoValue() throws Exception {
+    var parserOutput = parseTrees("return");
+    var ast = parserOutput.jsonAst();
+
+    var returnStmt = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Return", returnStmt.get("type").getAsString());
+    assertTrue(returnStmt.get("value").isJsonNull());
+  }
+
+  @Test
+  void forTupleTargetAndIter() throws Exception {
+    var parserOutput = parseTrees("for i, x in y, z: w");
+    var ast = parserOutput.jsonAst();
+
+    var forStmt = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("For", forStmt.get("type").getAsString());
+
+    var target = forStmt.get("target").getAsJsonObject();
+    assertEquals("Tuple", target.get("type").getAsString());
+    var targetElts = target.get("elts").getAsJsonArray();
+    assertEquals(2, targetElts.size());
+    assertName("i", targetElts.get(0));
+    assertName("x", targetElts.get(1));
+
+    var iter = forStmt.get("iter").getAsJsonObject();
+    assertEquals("Tuple", iter.get("type").getAsString());
+    var iterElts = iter.get("elts").getAsJsonArray();
+    assertEquals(2, iterElts.size());
+    assertName("y", iterElts.get(0));
+    assertName("z", iterElts.get(1));
+
+    var body = forStmt.get("body").getAsJsonArray();
+    assertEquals(1, body.size());
+    var expr = body.get(0).getAsJsonObject();
+    assertEquals("Expr", expr.get("type").getAsString());
+    assertName("w", expr.get("value"));
+  }
+
+  @Test
+  void globalSingleName() throws Exception {
+    var parserOutput = parseTrees("global x");
+    var ast = parserOutput.jsonAst();
+
+    var globalStmt = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Global", globalStmt.get("type").getAsString());
+
+    var names = globalStmt.get("names").getAsJsonArray();
+    assertEquals(1, names.size());
+    assertEquals("x", names.get(0).getAsString());
+  }
+
+  @Test
+  void globalMultipleNames() throws Exception {
+    var parserOutput = parseTrees("global x, y");
+    var ast = parserOutput.jsonAst();
+
+    var globalStmt = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Global", globalStmt.get("type").getAsString());
+
+    var names = globalStmt.get("names").getAsJsonArray();
+    assertEquals(2, names.size());
+    assertEquals("x", names.get(0).getAsString());
+    assertEquals("y", names.get(1).getAsString());
+  }
+
+  @Test
+  void raiseStatement() throws Exception {
+    var parserOutput = parseTrees("raise x");
+    var ast = parserOutput.jsonAst();
+
+    var raiseStmt = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Raise", raiseStmt.get("type").getAsString());
+    assertName("x", raiseStmt.get("exc"));
+  }
+
+  @Test
+  void functionDefWithDefaultAndEmptyReturn() throws Exception {
+    var parserOutput = parseTrees("def f(x, y=None): return");
+    var ast = parserOutput.jsonAst();
+
+    var funcDef = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("FunctionDef", funcDef.get("type").getAsString());
+    assertEquals("f", funcDef.get("name").getAsString());
+
+    var args = funcDef.get("args").getAsJsonObject();
+    assertEquals("arguments", args.get("type").getAsString());
+
+    var argsList = args.get("args").getAsJsonArray();
+    assertEquals(2, argsList.size());
+    assertEquals("x", argsList.get(0).getAsJsonObject().get("arg").getAsString());
+    assertEquals("y", argsList.get(1).getAsJsonObject().get("arg").getAsString());
+
+    var defaults = args.get("defaults").getAsJsonArray();
+    assertEquals(1, defaults.size());
+    var defaultVal = defaults.get(0).getAsJsonObject();
+    assertEquals("Constant", defaultVal.get("type").getAsString());
+    assertEquals("NoneType", defaultVal.get("typename").getAsString());
+    assertTrue(defaultVal.get("value").isJsonNull());
+
+    var body = funcDef.get("body").getAsJsonArray();
+    assertEquals(1, body.size());
+    var returnStmt = body.get(0).getAsJsonObject();
+    assertEquals("Return", returnStmt.get("type").getAsString());
+    assertTrue(returnStmt.get("value").isJsonNull());
+  }
+
+  @Test
+  void lambdaNoArgs() throws Exception {
+    var parserOutput = parseTrees("lambda: x");
+    var ast = parserOutput.jsonAst();
+
+    var expr = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Expr", expr.get("type").getAsString());
+
+    var lambda = expr.get("value").getAsJsonObject();
+    assertEquals("Lambda", lambda.get("type").getAsString());
+
+    var args = lambda.get("args").getAsJsonObject();
+    assertEquals("arguments", args.get("type").getAsString());
+    assertEquals(0, args.get("args").getAsJsonArray().size());
+
+    assertName("x", lambda.get("body"));
+  }
+
+  @Test
+  void tryExceptFinally() throws Exception {
+    var parserOutput =
+        parseTrees(
+            """
+            try:
+              x
+            except:
+              w
+            finally:
+              z
+            """);
+    var ast = parserOutput.jsonAst();
+
+    var tryStmt = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Try", tryStmt.get("type").getAsString());
+
+    var body = tryStmt.get("body").getAsJsonArray();
+    assertEquals(1, body.size());
+    var bodyExpr = body.get(0).getAsJsonObject();
+    assertEquals("Expr", bodyExpr.get("type").getAsString());
+    assertName("x", bodyExpr.get("value"));
+
+    var handlers = tryStmt.get("handlers").getAsJsonArray();
+    assertEquals(1, handlers.size());
+    var handler = handlers.get(0).getAsJsonObject();
+    assertTrue(handler.get("type").isJsonNull());
+    assertTrue(handler.get("name").isJsonNull());
+    var handlerBody = handler.get("body").getAsJsonArray();
+    assertEquals(1, handlerBody.size());
+    var handlerExpr = handlerBody.get(0).getAsJsonObject();
+    assertEquals("Expr", handlerExpr.get("type").getAsString());
+    assertName("w", handlerExpr.get("value"));
+
+    var finalbody = tryStmt.get("finalbody").getAsJsonArray();
+    assertEquals(1, finalbody.size());
+    var finalExpr = finalbody.get(0).getAsJsonObject();
+    assertEquals("Expr", finalExpr.get("type").getAsString());
+    assertName("z", finalExpr.get("value"));
+  }
+
+  @Test
+  void tryExceptAs() throws Exception {
+    var parserOutput =
+        parseTrees(
+            """
+            try:
+              x
+            except y as z:
+              w
+            """);
+    var ast = parserOutput.jsonAst();
+
+    var tryStmt = getSingletonStatement(ast).getAsJsonObject();
+    assertEquals("Try", tryStmt.get("type").getAsString());
+
+    var body = tryStmt.get("body").getAsJsonArray();
+    assertEquals(1, body.size());
+    var bodyExpr = body.get(0).getAsJsonObject();
+    assertEquals("Expr", bodyExpr.get("type").getAsString());
+    assertName("x", bodyExpr.get("value"));
+
+    var handlers = tryStmt.get("handlers").getAsJsonArray();
+    assertEquals(1, handlers.size());
+    var handler = handlers.get(0).getAsJsonObject();
+    assertName("y", handler.get("type"));
+    assertEquals("z", handler.get("name").getAsString());
+    var handlerBody = handler.get("body").getAsJsonArray();
+    assertEquals(1, handlerBody.size());
+    var handlerExpr = handlerBody.get(0).getAsJsonObject();
+    assertEquals("Expr", handlerExpr.get("type").getAsString());
+    assertName("w", handlerExpr.get("value"));
+
+    var finalbody = tryStmt.get("finalbody").getAsJsonArray();
+    assertEquals(0, finalbody.size());
   }
 
   private JsonElement getSingletonStatement(JsonElement astRoot) {
