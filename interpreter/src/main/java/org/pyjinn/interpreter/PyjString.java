@@ -1084,9 +1084,7 @@ public final class PyjString {
         && (paramTypes[0] == Script.PyjDict.class || Map.class.isAssignableFrom(paramTypes[0]))) {
       return (env, object, params) -> {
         Map<?, ?> sourceMap =
-            params[0] instanceof Script.PyjDict dict
-                ? dict.getJavaMap()
-                : (Map<?, ?>) params[0];
+            params[0] instanceof Script.PyjDict dict ? dict.getJavaMap() : (Map<?, ?>) params[0];
         Map<Object, Object> result = new HashMap<>();
         for (var entry : sourceMap.entrySet()) {
           Object key = Script.TypeChecker.unwrapJavaString(entry.getKey());
@@ -1175,8 +1173,7 @@ public final class PyjString {
               Object result = pyjTable.callMethod(env, "__getitem__", cp);
               if (result == Script.PyjObject.UNDEFINED_RESULT) {
                 throw new IllegalArgumentException(
-                    "'%s' object is not subscriptable"
-                        .formatted(Script.getSimpleTypeName(table)));
+                    "'%s' object is not subscriptable".formatted(Script.getSimpleTypeName(table)));
               }
               found = true;
               replacement = result;
@@ -1193,8 +1190,7 @@ public final class PyjString {
             Object unwrapped = Script.TypeChecker.unwrapJavaString(replacement);
             if (unwrapped instanceof Integer replCp) {
               if (replCp < 0 || replCp > Character.MAX_CODE_POINT) {
-                throw new IllegalArgumentException(
-                    "character mapping must be in range(0x110000)");
+                throw new IllegalArgumentException("character mapping must be in range(0x110000)");
               }
               out.appendCodePoint(replCp);
             } else if (unwrapped instanceof String replStr) {
@@ -1612,7 +1608,8 @@ public final class PyjString {
     }
 
     char sign = 0;
-    if (pos < len && (spec.charAt(pos) == '+' || spec.charAt(pos) == '-' || spec.charAt(pos) == ' ')) {
+    if (pos < len
+        && (spec.charAt(pos) == '+' || spec.charAt(pos) == '-' || spec.charAt(pos) == ' ')) {
       sign = spec.charAt(pos);
       pos++;
     }

@@ -311,8 +311,7 @@ public class PyjStringTest {
     assertEquals(new Script.PyjList(List.of("a", "b", "c", "d", "e", "f")), getVariable("s10"));
     assertEquals(true, getVariable("is_list"));
 
-    assertThrows(
-        IllegalArgumentException.class, () -> execute("'a\\nb'.splitlines(invalid=True)"));
+    assertThrows(IllegalArgumentException.class, () -> execute("'a\\nb'.splitlines(invalid=True)"));
     assertThrows(IllegalArgumentException.class, () -> execute("'a\\nb'.splitlines('yes')"));
   }
 

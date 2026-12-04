@@ -4839,7 +4839,8 @@ public class ScriptTest {
         """);
 
     assertEquals(List.of("a", "b", "c"), getVariable(Script.PyjList.class, "chars").getJavaList());
-    assertEquals(List.of("a", "b", "c"), getVariable(Script.PyjList.class, "as_list").getJavaList());
+    assertEquals(
+        List.of("a", "b", "c"), getVariable(Script.PyjList.class, "as_list").getJavaList());
     assertEquals(Script.PyjTuple.of("a", "b", "c"), getVariable("as_tuple"));
     assertEquals(
         List.of(Script.PyjTuple.of(0, "a"), Script.PyjTuple.of(1, "b")),
@@ -4898,8 +4899,7 @@ public class ScriptTest {
     assertEquals("\uD83D\uDE00", getVariable("chr_emoji"));
 
     assertEquals(
-        List.of(
-            Script.PyjTuple.of(0, "x"), Script.PyjTuple.of(1, "y"), Script.PyjTuple.of(2, "z")),
+        List.of(Script.PyjTuple.of(0, "x"), Script.PyjTuple.of(1, "y"), Script.PyjTuple.of(2, "z")),
         getVariable(Script.PyjList.class, "enum_default").getJavaList());
     assertEquals(
         List.of(Script.PyjTuple.of(5, "x"), Script.PyjTuple.of(6, "y")),
@@ -5288,12 +5288,9 @@ public class ScriptTest {
     assertArrayEquals(new int[] {}, getVariable(int[].class, "int_empty"));
 
     var jsonArray = JsonParser.parseString("[10, 20, 30, 40, 50]").getAsJsonArray();
-    var jsonSliced =
-        (List<?>)
-            Script.ArrayIndex.getItem(jsonArray, new Script.Slice(4, 0, -2));
+    var jsonSliced = (List<?>) Script.ArrayIndex.getItem(jsonArray, new Script.Slice(4, 0, -2));
     assertEquals(
-        List.of(50, 30),
-        jsonSliced.stream().map(e -> ((JsonElement) e).getAsInt()).toList());
+        List.of(50, 30), jsonSliced.stream().map(e -> ((JsonElement) e).getAsInt()).toList());
   }
 
   @Test
@@ -5360,8 +5357,7 @@ public class ScriptTest {
     assertEquals(List.of(10, 1, 30, 3, 50), getVariable(List.class, "jl"));
 
     assertEquals(List.of(1, 3, 5), getVariable(Script.PyjList.class, "del_pos").getJavaList());
-    assertEquals(
-        List.of(0, 1, 3, 5), getVariable(Script.PyjList.class, "del_neg").getJavaList());
+    assertEquals(List.of(0, 1, 3, 5), getVariable(Script.PyjList.class, "del_neg").getJavaList());
     assertEquals(List.of(0, 1, 4), getVariable(Script.PyjList.class, "del_rev1").getJavaList());
     assertEquals(
         List.of(0, 2, 3, 4), getVariable(Script.PyjList.class, "del_single").getJavaList());
@@ -5426,8 +5422,7 @@ public class ScriptTest {
     assertEquals(1, maxStep.length());
 
     assertThrows(
-        IllegalArgumentException.class,
-        () -> new Script.Slice(null, null, 1).resolveIndices(-1));
+        IllegalArgumentException.class, () -> new Script.Slice(null, null, 1).resolveIndices(-1));
   }
 
   private Object getVariable(String variableName) {
@@ -5454,6 +5449,4 @@ public class ScriptTest {
     env = script.mainModule().globals();
     return env;
   }
-
-  // TODO(maxuser): Implement parity for most common str methods
 }
