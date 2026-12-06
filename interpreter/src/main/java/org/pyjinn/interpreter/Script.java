@@ -203,6 +203,7 @@ public class Script {
   private final ClassLoader classLoader;
   private final ModuleHandler moduleHandler;
   private final SymbolCache symbolCache;
+  private final JavaAccessDeniedHandler accessDeniedHandler;
 
   // Map from module filensame ("foo/bar/baz.py") to Module instance.
   // Every value in this map is unique.
@@ -240,6 +241,94 @@ public class Script {
   // output within interactive REPL.
   private Consumer<Object> globalExpressionHandler = null;
 
+  public static Builder builder() {
+    return new Builder();
+  }
+
+  public static final class Builder {
+    private String scriptFilename = "<stdin>";
+    private ClassLoader classLoader = ClassLoader.getSystemClassLoader();
+    private ModuleHandler moduleHandler = new ModuleHandler() {};
+    private java.util.function.Function<String, String> toRuntimeClassName = className -> className;
+    private java.util.function.Function<String, String> toPrettyClassName = className -> className;
+    private BiFunction<Class<?>, String, String> toRuntimeFieldName =
+        (clazz, fieldName) -> fieldName;
+    private BiFunction<Class<?>, String, Set<String>> toRuntimeMethodNames =
+        (clazz, methodName) -> Set.of(methodName);
+    private JavaAccessPolicy accessPolicy = JavaAccessPolicy.allowAll();
+    private JavaAccessDeniedHandler accessDeniedHandler = null;
+
+    private Builder() {}
+
+    public Builder filename(String scriptFilename) {
+      this.scriptFilename = Objects.requireNonNull(scriptFilename, "scriptFilename");
+      return this;
+    }
+
+    public Builder classLoader(ClassLoader classLoader) {
+      this.classLoader = Objects.requireNonNull(classLoader, "classLoader");
+      return this;
+    }
+
+    public Builder moduleHandler(ModuleHandler moduleHandler) {
+      this.moduleHandler = Objects.requireNonNull(moduleHandler, "moduleHandler");
+      return this;
+    }
+
+    public Builder toRuntimeClassName(
+        java.util.function.Function<String, String> toRuntimeClassName) {
+      this.toRuntimeClassName = Objects.requireNonNull(toRuntimeClassName, "toRuntimeClassName");
+      return this;
+    }
+
+    public Builder toPrettyClassName(
+        java.util.function.Function<String, String> toPrettyClassName) {
+      this.toPrettyClassName = Objects.requireNonNull(toPrettyClassName, "toPrettyClassName");
+      return this;
+    }
+
+    public Builder toRuntimeFieldName(BiFunction<Class<?>, String, String> toRuntimeFieldName) {
+      this.toRuntimeFieldName = Objects.requireNonNull(toRuntimeFieldName, "toRuntimeFieldName");
+      return this;
+    }
+
+    public Builder toRuntimeMethodNames(
+        BiFunction<Class<?>, String, Set<String>> toRuntimeMethodNames) {
+      this.toRuntimeMethodNames =
+          Objects.requireNonNull(toRuntimeMethodNames, "toRuntimeMethodNames");
+      return this;
+    }
+
+    public Builder accessPolicy(JavaAccessPolicy accessPolicy) {
+      this.accessPolicy = Objects.requireNonNull(accessPolicy, "accessPolicy");
+      return this;
+    }
+
+    /**
+     * Configures the handler invoked when a script triggers a {@link JavaAccessDeniedException},
+     * deciding whether the exception is thrown into the script or thrown out of the script.
+     */
+    public Builder accessDeniedHandler(JavaAccessDeniedHandler accessDeniedHandler) {
+      this.accessDeniedHandler = Objects.requireNonNull(accessDeniedHandler, "accessDeniedHandler");
+      return this;
+    }
+
+    public Script build() {
+      JavaAccessDeniedHandler effectiveHandler =
+          accessDeniedHandler != null ? accessDeniedHandler : accessPolicy::onAccessDenied;
+      return new Script(
+          scriptFilename,
+          classLoader,
+          moduleHandler,
+          toRuntimeClassName,
+          toPrettyClassName,
+          toRuntimeFieldName,
+          toRuntimeMethodNames,
+          accessPolicy,
+          effectiveHandler);
+    }
+  }
+
   public Script() {
     this(
         "<stdin>",
@@ -248,7 +337,9 @@ public class Script {
         className -> className,
         className -> className,
         (clazz, fieldName) -> fieldName,
-        (clazz, methodName) -> Set.of(methodName));
+        (clazz, methodName) -> Set.of(methodName),
+        JavaAccessPolicy.allowAll(),
+        JavaAccessDeniedHandler.throwIntoScript());
   }
 
   private static final String MAIN_MODULE_NAME = "__main__";
@@ -261,12 +352,49 @@ public class Script {
       java.util.function.Function<String, String> toPrettyClassName,
       BiFunction<Class<?>, String, String> toRuntimeFieldName,
       BiFunction<Class<?>, String, Set<String>> toRuntimeMethodNames) {
+    this(
+        scriptFilename,
+        classLoader,
+        moduleHandler,
+        toRuntimeClassName,
+        toPrettyClassName,
+        toRuntimeFieldName,
+        toRuntimeMethodNames,
+        JavaAccessPolicy.allowAll(),
+        JavaAccessDeniedHandler.throwIntoScript());
+  }
+
+  private Script(
+      String scriptFilename,
+      ClassLoader classLoader,
+      ModuleHandler moduleHandler,
+      java.util.function.Function<String, String> toRuntimeClassName,
+      java.util.function.Function<String, String> toPrettyClassName,
+      BiFunction<Class<?>, String, String> toRuntimeFieldName,
+      BiFunction<Class<?>, String, Set<String>> toRuntimeMethodNames,
+      JavaAccessPolicy accessPolicy,
+      JavaAccessDeniedHandler accessDeniedHandler) {
     this.classLoader = classLoader;
     this.moduleHandler = moduleHandler;
+    this.accessDeniedHandler = Objects.requireNonNull(accessDeniedHandler, "accessDeniedHandler");
     this.symbolCache =
         new SymbolCache(
-            toRuntimeClassName, toPrettyClassName, toRuntimeFieldName, toRuntimeMethodNames);
+            toRuntimeClassName,
+            toPrettyClassName,
+            toRuntimeFieldName,
+            toRuntimeMethodNames,
+            accessPolicy);
     this.modulesByName.put(MAIN_MODULE_NAME, new Module(this, scriptFilename, MAIN_MODULE_NAME));
+  }
+
+  /** Returns the immutable {@link JavaAccessPolicy} configured for this script. */
+  public JavaAccessPolicy accessPolicy() {
+    return symbolCache.accessPolicy();
+  }
+
+  /** Returns the immutable {@link JavaAccessDeniedHandler} configured for this script. */
+  public JavaAccessDeniedHandler accessDeniedHandler() {
+    return accessDeniedHandler;
   }
 
   /** If non-null, called with values of expression statements in global context. Used in REPL. */
@@ -4338,9 +4466,20 @@ public class Script {
       private final StringBuilder shortOutput = new StringBuilder();
       private final StringBuilder fullOutput = new StringBuilder();
       private int superclassTraversalDepth = 0;
+      private JavaAccessPolicy.AccessRequest accessDeniedRequest = null;
 
       public Diagnostics(java.util.function.Function<String, String> toPrettyClassName) {
         this.toPrettyClassName = toPrettyClassName;
+      }
+
+      public void recordAccessDenied(JavaAccessPolicy.AccessRequest request) {
+        if (this.accessDeniedRequest == null) {
+          this.accessDeniedRequest = request;
+        }
+      }
+
+      public JavaAccessPolicy.AccessRequest accessDeniedRequest() {
+        return accessDeniedRequest;
       }
 
       public void append(String message) {
@@ -4442,6 +4581,27 @@ public class Script {
         String methodName,
         Class<?>[] paramTypes,
         Diagnostics diagnostics) {
+      return findBestMatchingMethod(
+          clazz,
+          isStaticMethod,
+          toRuntimeMethodNames,
+          className -> className,
+          JavaAccessPolicy.allowAll(),
+          methodName,
+          paramTypes,
+          diagnostics);
+    }
+
+    // paramTypes is destructive because it can overwrite type like JavaString -> String
+    public static Optional<MethodInvoker> findBestMatchingMethod(
+        Class<?> clazz,
+        boolean isStaticMethod,
+        BiFunction<Class<?>, String, Set<String>> toRuntimeMethodNames,
+        java.util.function.Function<String, String> toPrettyClassName,
+        JavaAccessPolicy accessPolicy,
+        String methodName,
+        Class<?>[] paramTypes,
+        Diagnostics diagnostics) {
 
       // Translate Java string methods to Pyjinn string methods. When no Pyjinn str method matches,
       // intentionally fall back to java.lang.String methods below (subject to any reflection
@@ -4495,6 +4655,13 @@ public class Script {
               (method, runtimeMethodNames) ->
                   Modifier.isStatic(method.getModifiers()) == isStaticMethod
                       && runtimeMethodNames.contains(method.getName()),
+              method ->
+                  new JavaAccessPolicy.AccessRequest(
+                      JavaAccessPolicy.AccessKind.METHOD,
+                      toPrettyClassName.apply(method.getDeclaringClass().getName()),
+                      methodName,
+                      method.getDeclaringClass()),
+              accessPolicy,
               paramTypes,
               /* traverseSuperclasses= */ true,
               diagnostics);
@@ -4552,6 +4719,17 @@ public class Script {
     // paramTypes is destructive because it can overwrite type like JavaString -> String
     public static Optional<ConstructorInvoker> findBestMatchingConstructor(
         Class<?> clazz, Class<?>[] paramTypes, Diagnostics diagnostics) {
+      return findBestMatchingConstructor(
+          clazz, className -> className, JavaAccessPolicy.allowAll(), paramTypes, diagnostics);
+    }
+
+    // paramTypes is destructive because it can overwrite type like JavaString -> String
+    public static Optional<ConstructorInvoker> findBestMatchingConstructor(
+        Class<?> clazz,
+        java.util.function.Function<String, String> toPrettyClassName,
+        JavaAccessPolicy accessPolicy,
+        Class<?>[] paramTypes,
+        Diagnostics diagnostics) {
       // Unwrap JavaString wrappers to expose plain ol' String.
       boolean hasJavaStringParam = false;
       for (int i = 0; i < paramTypes.length; ++i) {
@@ -4575,6 +4753,13 @@ public class Script {
               c -> null,
               Class<?>::getConstructors,
               (c, p) -> true,
+              ctor ->
+                  new JavaAccessPolicy.AccessRequest(
+                      JavaAccessPolicy.AccessKind.CONSTRUCTOR,
+                      toPrettyClassName.apply(ctor.getDeclaringClass().getName()),
+                      "<init>",
+                      ctor.getDeclaringClass()),
+              accessPolicy,
               paramTypes,
               /* traverseSuperclasses= */ false,
               diagnostics);
@@ -4612,13 +4797,12 @@ public class Script {
         java.util.function.Function<Class<?>, U> perClassDataFactory,
         java.util.function.Function<Class<?>, T[]> executableGetter,
         BiPredicate<T, U> filter,
+        java.util.function.Function<T, JavaAccessPolicy.AccessRequest> accessRequestFactory,
+        JavaAccessPolicy accessPolicy,
         Class<?>[] paramTypes,
         boolean traverseSuperclasses,
         Diagnostics diagnostics) {
-      // TODO(maxuser): Generalize the restriction on class names and make it user-configurable.
-      boolean isAccessibleClass = isPublic(clazz) && !clazz.getName().startsWith("sun.");
-
-      if (isAccessibleClass) {
+      if (isJvmAccessible(clazz)) {
         U perClassData = perClassDataFactory.apply(clazz);
         int bestScore = 0; // Zero means that no viable executable has been found.
         Optional<T> bestExecutable = Optional.empty();
@@ -4629,7 +4813,25 @@ public class Script {
         }
         for (T executable : executables) {
           if (filter.test(executable, perClassData)) {
+            if (!isJvmAccessible(executable.getDeclaringClass())) {
+              logger.log(
+                  "    callable member of '%s' has inaccessible declaring class: %s",
+                  clazz, executable);
+              continue;
+            }
             int score = getTypeCheckScore(executable.getParameterTypes(), paramTypes);
+            if (score > 0) {
+              var accessRequest = accessRequestFactory.apply(executable);
+              if (!accessPolicy.isAllowed(accessRequest)) {
+                logger.log(
+                    "    callable member of '%s' denied by access policy: %s", clazz, executable);
+                if (diagnostics != null) {
+                  diagnostics.recordAccessDenied(accessRequest);
+                  diagnostics.append("- access denied: %s\n".formatted(executable));
+                }
+                continue;
+              }
+            }
             if (score > bestScore) {
               bestScore = score;
               bestExecutable = Optional.of(executable);
@@ -4672,6 +4874,8 @@ public class Script {
                     perClassDataFactory,
                     executableGetter,
                     filter,
+                    accessRequestFactory,
+                    accessPolicy,
                     paramTypes,
                     true,
                     diagnostics);
@@ -4687,6 +4891,8 @@ public class Script {
                 perClassDataFactory,
                 executableGetter,
                 filter,
+                accessRequestFactory,
+                accessPolicy,
                 paramTypes,
                 true,
                 diagnostics);
@@ -4707,6 +4913,20 @@ public class Script {
       // See defintion of modifiers in the JVM spec:
       // https://docs.oracle.com/javase/specs/jvms/se7/html/jvms-4.html#jvms-4.1-200-E.1
       return (clss.getModifiers() & PUBLIC_MODIFIER) != 0;
+    }
+
+    /**
+     * Returns whether {@code clazz} can be accessed reflectively by {@link Script} under JVM
+     * visibility and JPMS module export rules.
+     */
+    static boolean isJvmAccessible(Class<?> clazz) {
+      for (Class<?> c = clazz; c != null; c = c.getEnclosingClass()) {
+        if (!isPublic(c)) {
+          return false;
+        }
+      }
+      String pkg = clazz.getPackageName();
+      return pkg.isEmpty() || clazz.getModule().isExported(pkg, Script.class.getModule());
     }
 
     /**
@@ -5958,11 +6178,23 @@ public class Script {
   public record JavaClassCall(String name, SymbolCache symbolCache, ClassLoader classLoader)
       implements Expression {
     public Object loadClass(Context context) {
+      var preLoadRequest =
+          new JavaAccessPolicy.AccessRequest(JavaAccessPolicy.AccessKind.CLASS, name, null, null);
+      if (!symbolCache.accessPolicy().isAllowed(preLoadRequest)) {
+        throw new JavaAccessDeniedException(preLoadRequest);
+      }
       final Class<?> type;
       try {
         type = classLoader.loadClass(symbolCache.getRuntimeClassName(name));
       } catch (ClassNotFoundException e) {
         throw new IllegalArgumentException(e);
+      }
+      String prettyLoadedName = symbolCache.getPrettyClassName(type.getName());
+      var postLoadRequest =
+          new JavaAccessPolicy.AccessRequest(
+              JavaAccessPolicy.AccessKind.CLASS, prettyLoadedName, null, type);
+      if (!symbolCache.accessPolicy().isAllowed(postLoadRequest)) {
+        throw new JavaAccessDeniedException(postLoadRequest);
       }
       return JavaClass.of(type);
     }
@@ -6972,6 +7204,9 @@ public class Script {
         var memberAccessor = FieldAccess.getMember(object, methodName, symbolCache);
         if (memberAccessor instanceof SymbolCache.NestedClassAccessor classAccessor) {
           return JavaClass.of(classAccessor.nestedClass()).call(env, params);
+        } else if (memberAccessor instanceof SymbolCache.DeniedMemberAccessor denied
+            && denied.request().kind() == JavaAccessPolicy.AccessKind.CLASS) {
+          throw new JavaAccessDeniedException(denied.request());
         }
       } else {
         if (object == null) {
@@ -6993,6 +7228,8 @@ public class Script {
                       clazz,
                       isStaticMethod,
                       symbolCache::getRuntimeMethodNames,
+                      symbolCache::getPrettyClassName,
+                      symbolCache.accessPolicy(),
                       methodName,
                       paramTypes,
                       /* diagnostics= */ null));
@@ -7009,9 +7246,14 @@ public class Script {
             clazz,
             isStaticMethod,
             symbolCache::getRuntimeMethodNames,
+            symbolCache::getPrettyClassName,
+            symbolCache.accessPolicy(),
             methodName,
             paramTypes,
             diagnostics);
+        if (diagnostics.accessDeniedRequest() != null) {
+          throw new JavaAccessDeniedException(diagnostics.accessDeniedRequest());
+        }
         throw diagnostics.createException();
       }
     }
@@ -7037,6 +7279,18 @@ public class Script {
      * @param function
      */
     public static Object implement(Environment env, Class<?> iface, Function function) {
+      if (env != null && env.script() != null) {
+        var symbolCache = env.script().symbolCache;
+        var request =
+            new JavaAccessPolicy.AccessRequest(
+                JavaAccessPolicy.AccessKind.PROXY,
+                symbolCache.getPrettyClassName(iface.getName()),
+                null,
+                iface);
+        if (!symbolCache.accessPolicy().isAllowed(request)) {
+          throw new JavaAccessDeniedException(request);
+        }
+      }
       return Proxy.newProxyInstance(
           iface.getClassLoader(),
           new Class<?>[] {iface},
@@ -7265,14 +7519,23 @@ public class Script {
       }
     }
 
-    private static SymbolCache.NestedClassAccessor getNestedClass(
+    private static SymbolCache.MemberAccessor getNestedClass(
         Class<?> type, String memberName, SymbolCache symbolCache) {
       for (var nestedClass : type.getClasses()) {
+        if (!TypeChecker.isJvmAccessible(nestedClass)) {
+          continue;
+        }
         String prettyNestedClassName = symbolCache.getPrettyClassName(nestedClass.getName());
         int lastDollarIndex = prettyNestedClassName.lastIndexOf('$');
         if (lastDollarIndex != -1 && lastDollarIndex != prettyNestedClassName.length() - 1) {
           String nestedClassName = prettyNestedClassName.substring(lastDollarIndex + 1);
           if (nestedClassName.equals(memberName)) {
+            var request =
+                new JavaAccessPolicy.AccessRequest(
+                    JavaAccessPolicy.AccessKind.CLASS, prettyNestedClassName, null, nestedClass);
+            if (!symbolCache.accessPolicy().isAllowed(request)) {
+              return new SymbolCache.DeniedMemberAccessor(request);
+            }
             return new SymbolCache.NestedClassAccessor(nestedClass);
           }
         }
@@ -7280,11 +7543,25 @@ public class Script {
       return null; // No matching nested class found.
     }
 
-    private static SymbolCache.ClassFieldAccessor getClassField(
+    private static SymbolCache.MemberAccessor getClassField(
         Class<?> type, String memberName, SymbolCache symbolCache) {
       String fieldName = symbolCache.getRuntimeFieldName(type, memberName);
       try {
-        return new SymbolCache.ClassFieldAccessor(type.getField(fieldName));
+        var field = type.getField(fieldName);
+        Class<?> declaringClass = field.getDeclaringClass();
+        if (!TypeChecker.isJvmAccessible(declaringClass)) {
+          return null;
+        }
+        var request =
+            new JavaAccessPolicy.AccessRequest(
+                JavaAccessPolicy.AccessKind.FIELD,
+                symbolCache.getPrettyClassName(declaringClass.getName()),
+                memberName,
+                declaringClass);
+        if (!symbolCache.accessPolicy().isAllowed(request)) {
+          return new SymbolCache.DeniedMemberAccessor(request);
+        }
+        return new SymbolCache.ClassFieldAccessor(field);
       } catch (NoSuchFieldException e) {
         return null;
       }
@@ -7294,7 +7571,21 @@ public class Script {
         Class<?> type, String memberName, SymbolCache symbolCache) {
       String fieldName = symbolCache.getRuntimeFieldName(type, memberName);
       try {
-        return new SymbolCache.InstanceFieldAccessor(type.getField(fieldName));
+        var field = type.getField(fieldName);
+        Class<?> declaringClass = field.getDeclaringClass();
+        if (!TypeChecker.isJvmAccessible(declaringClass)) {
+          return null;
+        }
+        var request =
+            new JavaAccessPolicy.AccessRequest(
+                JavaAccessPolicy.AccessKind.FIELD,
+                symbolCache.getPrettyClassName(declaringClass.getName()),
+                memberName,
+                declaringClass);
+        if (!symbolCache.accessPolicy().isAllowed(request)) {
+          return new SymbolCache.DeniedMemberAccessor(request);
+        }
+        return new SymbolCache.InstanceFieldAccessor(field);
       } catch (NoSuchFieldException e) {
         return null;
       }
@@ -7512,14 +7803,26 @@ public class Script {
               cacheKey,
               ignoreKey ->
                   TypeChecker.findBestMatchingConstructor(
-                      clazz, paramTypes, /* diagnostics= */ null));
+                      clazz,
+                      symbolCache::getPrettyClassName,
+                      symbolCache.accessPolicy(),
+                      paramTypes,
+                      /* diagnostics= */ null));
       if (ctor.isPresent()) {
         return ctor.get();
       }
 
       // Re-run type checker with the same args but with error diagnostics for creating exception.
       var diagnostics = new TypeChecker.Diagnostics(symbolCache::getPrettyClassName);
-      TypeChecker.findBestMatchingConstructor(clazz, paramTypes, diagnostics);
+      TypeChecker.findBestMatchingConstructor(
+          clazz,
+          symbolCache::getPrettyClassName,
+          symbolCache.accessPolicy(),
+          paramTypes,
+          diagnostics);
+      if (diagnostics.accessDeniedRequest() != null) {
+        throw new JavaAccessDeniedException(diagnostics.accessDeniedRequest());
+      }
       throw diagnostics.createException();
     }
   }

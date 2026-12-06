@@ -6,6 +6,8 @@ package org.pyjinn.interpreter;
 import static org.pyjinn.interpreter.Script.debug;
 import static org.pyjinn.interpreter.Script.logger;
 
+import java.lang.reflect.InvocationTargetException;
+import java.util.Objects;
 import org.pyjinn.interpreter.Script.Context;
 
 public class VirtualMachine {
@@ -31,9 +33,29 @@ public class VirtualMachine {
       if (debug) {
         logger.log("Line info: %s", context.code.getLineInfos());
       }
-      StopIteration stopIteration = e instanceof StopIteration s ? s : null;
       int lineno = getCodeLineNumber(context);
       context.appendScriptStack(lineno, e);
+
+      JavaAccessDeniedException accessDenied = unwrapAccessDenied(e);
+      if (accessDenied != null) {
+        if (accessDenied != e) {
+          context.appendScriptStack(lineno, accessDenied);
+        }
+        JavaAccessDeniedHandler.Action action = accessDenied.handledAction();
+        if (action == null) {
+          action =
+              Objects.requireNonNull(
+                  context.globals.script().accessDeniedHandler().onAccessDenied(accessDenied),
+                  "JavaAccessDeniedHandler returned null Action");
+          accessDenied.setHandledAction(action);
+        }
+        if (action == JavaAccessDeniedHandler.Action.THROW_OUT_OF_SCRIPT) {
+          unwindAllContexts(context);
+          throw accessDenied;
+        }
+      }
+
+      StopIteration stopIteration = e instanceof StopIteration s ? s : null;
       context.exception = e;
       Code.ExceptionalJump jump = null;
       while ((jump = context.code.getExceptionalJump(context.ip)) == null
@@ -66,6 +88,40 @@ public class VirtualMachine {
       }
     }
     return context;
+  }
+
+  private static JavaAccessDeniedException unwrapAccessDenied(Throwable t) {
+    Throwable current = t;
+    while (current != null) {
+      if (current instanceof JavaAccessDeniedException denied) {
+        return denied;
+      }
+      final Throwable next;
+      if (current instanceof PyjException pe && pe.thrown instanceof Throwable thrown) {
+        next = thrown;
+      } else if (current instanceof InvocationTargetException ite) {
+        next = ite.getTargetException();
+      } else {
+        next = current.getCause();
+      }
+      if (next == current) {
+        break;
+      }
+      current = next;
+    }
+    return null;
+  }
+
+  private static void unwindAllContexts(Context context) {
+    while (context != null) {
+      context.exception = null;
+      context.popUnwindsDownTo(0);
+      while (context.dataStackSize() > 0) {
+        context.popData();
+      }
+      context.ip = context.code.instructions().size();
+      context = context.callingContext();
+    }
   }
 
   private static boolean handleStopIteration(Context context, StopIteration stopIteration) {

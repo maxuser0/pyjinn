@@ -4,6 +4,7 @@
 package org.pyjinn.interpreter;
 
 import java.lang.reflect.Field;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -31,6 +32,9 @@ public class SymbolCache {
   // Mapping from an object's runtime class and its field's pretty name to its runtime
   // name.
   private final BiFunction<Class<?>, String, String> toRuntimeFieldName;
+
+  // Policy controlling allowed Java reflection lookups.
+  private final JavaAccessPolicy accessPolicy;
 
   private final ConcurrentHashMap<ConstructorCacheKey, Optional<ConstructorInvoker>> constructors =
       new ConcurrentHashMap<>();
@@ -70,15 +74,43 @@ public class SymbolCache {
     }
   }
 
+  public record DeniedMemberAccessor(JavaAccessPolicy.AccessRequest request)
+      implements MemberAccessor {
+    @Override
+    public Object from(Object object) {
+      throw new JavaAccessDeniedException(request);
+    }
+  }
+
   public SymbolCache(
       Function<String, String> toRuntimeClassName,
       Function<String, String> toPrettyClassName,
       BiFunction<Class<?>, String, String> toRuntimeFieldName,
       BiFunction<Class<?>, String, Set<String>> toRuntimeMethodNames) {
+    this(
+        toRuntimeClassName,
+        toPrettyClassName,
+        toRuntimeFieldName,
+        toRuntimeMethodNames,
+        JavaAccessPolicy.allowAll());
+  }
+
+  public SymbolCache(
+      Function<String, String> toRuntimeClassName,
+      Function<String, String> toPrettyClassName,
+      BiFunction<Class<?>, String, String> toRuntimeFieldName,
+      BiFunction<Class<?>, String, Set<String>> toRuntimeMethodNames,
+      JavaAccessPolicy accessPolicy) {
     this.toRuntimeClassName = toRuntimeClassName;
     this.toPrettyClassName = toPrettyClassName;
     this.toRuntimeFieldName = toRuntimeFieldName;
     this.toRuntimeMethodNames = toRuntimeMethodNames;
+    this.accessPolicy = Objects.requireNonNull(accessPolicy, "accessPolicy");
+  }
+
+  /** Returns the Java reflection access policy for this cache's script. */
+  public JavaAccessPolicy accessPolicy() {
+    return accessPolicy;
   }
 
   /** Maps a class' pretty name to its runtime name. */
